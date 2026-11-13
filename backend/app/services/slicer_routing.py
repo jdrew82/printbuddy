@@ -66,10 +66,7 @@ async def resolve_slicer_preference(
             return None
         raise HTTPException(
             status_code=400,
-            detail=(
-                f"Unknown preferred_slicer setting: {preferred!r}. "
-                "Expected 'orcaslicer' or 'bambu_studio'."
-            ),
+            detail=(f"Unknown preferred_slicer setting: {preferred!r}. Expected 'orcaslicer' or 'bambu_studio'."),
         )
     return chosen
 
