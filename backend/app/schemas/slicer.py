@@ -245,6 +245,21 @@ class SliceRequest(BaseModel):
             "embedded-settings path too (#2548)."
         ),
     )
+    slicer: Literal["bambu_studio", "orcaslicer"] | None = Field(
+        default=None,
+        description=(
+            "Which slicer-api sidecar to use for this request. When set, overrides "
+            "per-printer and global preferred_slicer. None ⇒ resolve via printer "
+            "preference then Settings default."
+        ),
+    )
+    printer_id: int | None = Field(
+        default=None,
+        description=(
+            "Optional fleet printer id whose preferred_slicer should apply when "
+            "``slicer`` is omitted."
+        ),
+    )
 
     @field_validator("bed_type")
     @classmethod

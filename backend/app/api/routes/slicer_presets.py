@@ -34,7 +34,6 @@ from backend.app.core.auth import (
     is_auth_enabled,
     require_ownership_permission,
 )
-from backend.app.core.config import settings as app_settings
 from backend.app.core.database import get_db
 from backend.app.core.permissions import Permission
 from backend.app.core.printer_scope import PrinterScope
@@ -85,10 +84,11 @@ router = APIRouter(prefix="/slicer", tags=["Slicer Presets"])
 # In-process cache for the bundled-profile list. The slicer sidecar walks a
 # read-only filesystem inside its own container, so the list only changes
 # across sidecar rebuilds — a long TTL is safe and avoids a sidecar round-trip
-# on every modal open. Per-user cache is unnecessary because bundled profiles
-# are global.
+# on every modal open. Keyed by slicer id so switching engines does not return
+# the other sidecar's Standard list. Per-user cache is unnecessary because
+# bundled profiles are global per engine.
 _BUNDLED_TTL_S = 3600.0
-_bundled_cache: tuple[float, dict[str, list[UnifiedPreset]]] | None = None
+_bundled_cache: dict[str, tuple[float, dict[str, list[UnifiedPreset]]]] = {}
 
 # Per-user cache for the cloud preset list. Cache key is (user_id, token_hash):
 # keying on the token hash means a logout/login or token-change automatically
@@ -388,18 +388,26 @@ def _first_scalar(value: object) -> str | None:
     return None
 
 
-async def _fetch_bundled_presets(db: AsyncSession, *, refresh: bool = False) -> dict[str, list[UnifiedPreset]]:
+async def _fetch_bundled_presets(
+    db: AsyncSession,
+    *,
+    slicer: str | None = None,
+    refresh: bool = False,
+) -> dict[str, list[UnifiedPreset]]:
     """Standard slicer-bundled profiles via the sidecar's /profiles/bundled.
 
-    ``refresh=True`` skips the in-process cache; see _fetch_cloud_presets for
-    the same shape and rationale.
+    Cached per slicer engine so Bambu Studio and OrcaSlicer listings don't
+    overwrite each other. ``refresh=True`` skips the in-process cache; see
+    _fetch_cloud_presets for the same shape and rationale.
     """
     global _bundled_cache
     now = time.monotonic()
-    if not refresh and _bundled_cache and now - _bundled_cache[0] < _BUNDLED_TTL_S:
-        return _bundled_cache[1]
+    slicer_id, api_url = await _resolve_slicer_api_url(db, slicer=slicer)
+    cache_key = slicer_id or "unknown"
+    cached = _bundled_cache.get(cache_key)
+    if not refresh and cached and now - cached[0] < _BUNDLED_TTL_S:
+        return cached[1]
 
-    api_url = await _resolve_slicer_api_url(db)
     if not api_url:
         # No sidecar configured at all — return empty rather than caching, so
         # users who configure one mid-session see results on next open.
@@ -444,38 +452,29 @@ async def _fetch_bundled_presets(db: AsyncSession, *, refresh: bool = False) -> 
                 preset.compatible_printers = _content_compatible_printers(entry)
             slots[slot].append(preset)
 
-    _bundled_cache = (now, slots)
+    _bundled_cache[cache_key] = (now, slots)
     return slots
 
 
-async def _resolve_slicer_api_url(db: AsyncSession) -> str | None:
-    """Pick the sidecar URL the bundled-listing fetch should hit.
+async def _resolve_slicer_api_url(
+    db: AsyncSession,
+    *,
+    slicer: str | None = None,
+) -> tuple[str | None, str | None]:
+    """Pick the sidecar URL the bundled-listing / bundles fetch should hit.
 
-    Mirrors the slice route's resolution at ``library.py:_run_slicer_with_fallback``:
-    the user's ``preferred_slicer`` setting decides which sidecar Printbuddy
-    talks to, and the per-install URL setting overrides the env default.
-    A user who prefers Bambu Studio gets the *bambu-studio-api* sidecar's
-    bundled list; a user who prefers OrcaSlicer gets the *orca-slicer-api*
-    sidecar's bundled list. Without this branch the listing would always
-    hit OrcaSlicer (port 3003) even for BambuStudio installs (port 3001),
-    leaving the Standard tier permanently empty for them.
+    Uses shared ``resolve_slicer_sidecar`` precedence (request override →
+    printer preference → global default). Returns ``(slicer_id, url)``; either
+    may be ``None`` when the preference is unknown or no URL is configured so
+    the Standard tier / bundle list can degrade empty instead of 400.
     """
-    from backend.app.api.routes.settings import get_setting
+    from backend.app.services.slicer_routing import resolve_slicer_sidecar
 
-    preferred = (await get_setting(db, "preferred_slicer")) or "bambu_studio"
-    if preferred == "orcaslicer":
-        configured = await get_setting(db, "orcaslicer_api_url")
-        url = (configured or app_settings.slicer_api_url).strip()
-    elif preferred == "bambu_studio":
-        configured = await get_setting(db, "bambu_studio_api_url")
-        url = (configured or app_settings.bambu_studio_api_url).strip()
-    else:
-        # Unknown preference — return None so the bundled tier is empty
-        # rather than crashing the modal. The slice route raises 400 here;
-        # we degrade silently because the modal's listing is informational.
-        logger.warning("Unknown preferred_slicer setting: %r — bundled tier disabled", preferred)
-        return None
-    return url or None
+    return await resolve_slicer_sidecar(
+        db,
+        override=slicer,
+        require_url=False,
+    )
 
 
 def _enrich_cloud_metadata(
@@ -688,7 +687,7 @@ async def get_preset_values(
         logger.info("Could not resolve %s preset %s for value lookup", slot, id)
         return unresolved("preset_unresolved")
 
-    api_url = await _resolve_slicer_api_url(db)
+    _, api_url = await _resolve_slicer_api_url(db)
     if not api_url:
         return unresolved("not_configured")
 
@@ -707,6 +706,7 @@ async def get_preset_values(
 
 @router.get("/presets", response_model=UnifiedPresetsResponse)
 async def list_unified_presets(
+    slicer: str | None = None,
     db: AsyncSession = Depends(get_db, scope="function"),
     current_user: User | None = RequirePermissionIfAuthEnabled(Permission.LIBRARY_UPLOAD),
     api_key_cloud_owner: User | None = Depends(resolve_api_key_cloud_owner),
@@ -733,12 +733,15 @@ async def list_unified_presets(
     owner User via ``resolve_api_key_cloud_owner`` when the key has the
     cloud-access scope, so the cloud tier surfaces correctly for them
     too — matching the slice route (#1182 follow-up).
+
+    ``slicer`` optionally overrides the global preferred_slicer so Standard
+    presets come from the matching sidecar (Bambu vs Orca).
     """
     cloud_token_user = current_user or api_key_cloud_owner
     orca_cloud, orca_cloud_status = await _fetch_orca_cloud_presets(db, cloud_token_user, refresh=refresh)
     cloud, cloud_status = await _fetch_cloud_presets(db, cloud_token_user, refresh=refresh)
     local = await _fetch_local_presets(db)
-    standard = await _fetch_bundled_presets(db, refresh=refresh)
+    standard = await _fetch_bundled_presets(db, slicer=slicer, refresh=refresh)
 
     orca_cloud, cloud, local, standard = _enrich_cloud_metadata(orca_cloud, cloud, local, standard)
     stock_aliases = _stock_aliases(cloud, standard)
@@ -918,6 +921,7 @@ async def list_loaded_spools(
 @router.get("/preview-progress/{request_id}")
 async def get_preview_slice_progress(
     request_id: str,
+    slicer: str | None = None,
     db: AsyncSession = Depends(get_db, scope="function"),
     _: tuple[User | ApiKeyActor | None, bool] = Depends(
         require_ownership_permission(
@@ -939,10 +943,12 @@ async def get_preview_slice_progress(
 
     Returns the sidecar's snapshot verbatim, or 404 when the request_id
     is unknown / completed and grace-window-expired.
+
+    ``slicer`` optionally targets the same sidecar that started the preview.
     """
     import httpx
 
-    api_url = await _resolve_slicer_api_url(db)
+    _, api_url = await _resolve_slicer_api_url(db, slicer=slicer)
     if not api_url:
         raise HTTPException(status_code=503, detail="No slicer sidecar configured")
     url = f"{api_url}/slice/progress/{request_id}"

@@ -22,7 +22,7 @@ async def _poll(error: Exception) -> HTTPException:
     client.__aexit__ = AsyncMock(return_value=False)
     client.get = AsyncMock(side_effect=error)
     with (
-        patch.object(slicer_presets, "_resolve_slicer_api_url", AsyncMock(return_value="http://sidecar:3000")),
+        patch.object(slicer_presets, "_resolve_slicer_api_url", AsyncMock(return_value=("bambu_studio", "http://sidecar:3000"))),
         patch("httpx.AsyncClient", return_value=client),
         pytest.raises(HTTPException) as raised,
     ):

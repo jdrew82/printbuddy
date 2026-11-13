@@ -30,10 +30,10 @@ def _sidecar(payload: dict) -> MagicMock:
 
 
 async def _fetch(payload: dict) -> dict:
-    sp._bundled_cache = None
+    sp._bundled_cache = {}
     svc = _sidecar(payload)
     with (
-        patch.object(sp, "_resolve_slicer_api_url", AsyncMock(return_value="http://ok")),
+        patch.object(sp, "_resolve_slicer_api_url", AsyncMock(return_value=("bambu_studio", "http://ok"))),
         patch.object(sp, "SlicerApiService", return_value=svc),
     ):
         return await sp._fetch_bundled_presets(MagicMock())

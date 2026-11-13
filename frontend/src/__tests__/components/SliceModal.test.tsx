@@ -28,14 +28,17 @@ vi.mock('../../api/client', () => ({
     getArchivePlates: vi.fn(),
     getLibraryFileFilamentRequirements: vi.fn(),
     getArchiveFilamentRequirements: vi.fn(),
-    getSettings: vi.fn().mockResolvedValue({}),
+    getSettings: vi.fn().mockResolvedValue({ preferred_slicer: 'bambu_studio' }),
     updateSettings: vi.fn().mockResolvedValue({}),
     // Slicer Pipelines (#1425)
     listSlicerPipelines: vi.fn(),
     createSlicerPipeline: vi.fn(),
-    getSlicerPrinterModels: vi.fn(),
+    getSlicerPrinterModels: vi.fn().mockResolvedValue({}),
     getSlicerPresetValues: vi.fn(),
     getSlicerLoadedSpools: vi.fn(),
+    getPrinters: vi.fn().mockResolvedValue([]),
+    getAssignments: vi.fn().mockResolvedValue([]),
+    getPreviewSliceProgress: vi.fn().mockResolvedValue(null),
   },
 }));
 
@@ -106,6 +109,11 @@ function presetSelects(): HTMLSelectElement[] {
 describe('SliceModal', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    (api.getSettings as ReturnType<typeof vi.fn>).mockResolvedValue({ preferred_slicer: 'bambu_studio' });
+    (api.getPrinters as ReturnType<typeof vi.fn>).mockResolvedValue([]);
+    (api.getAssignments as ReturnType<typeof vi.fn>).mockResolvedValue([]);
+    (api.getSlicerPrinterModels as ReturnType<typeof vi.fn>).mockResolvedValue({});
+    (api.getPreviewSliceProgress as ReturnType<typeof vi.fn>).mockResolvedValue(null);
     mockApi.getSlicerPresets.mockResolvedValue(fullThreeTier);
     mockApi.getSlicerPresetValues.mockResolvedValue({ resolved: true, values: {}, reason: 'ok' });
     mockApi.getSliceJob.mockResolvedValue({
