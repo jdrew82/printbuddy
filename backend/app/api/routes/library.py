@@ -4102,6 +4102,8 @@ async def _try_preview_slice_filaments(
     plate_id: int,
     file_path: Path,
     request_id: str | None = None,
+    slicer: str | None = None,
+    printer_id: int | None = None,
 ) -> list[dict] | None:
     """Run a preview slice via the user's configured sidecar. Same shape as
     the matching helper in archives.py — see that module for rationale.
@@ -4109,19 +4111,22 @@ async def _try_preview_slice_filaments(
     ``request_id``: when supplied, forwarded to the sidecar so the
     SliceModal's inline spinner + toast can poll the matching progress
     endpoint and show "Generating G-code (45%)" for the preview as well.
+
+    ``slicer`` / ``printer_id``: optional override / fleet-printer preference
+    for which sidecar runs the preview (same precedence as slice jobs).
     """
-    from backend.app.api.routes.settings import get_setting
     from backend.app.services.slice_preview import get_preview_filaments
     from backend.app.services.slicer_api import get_stall_timeout_seconds
+    from backend.app.services.slicer_routing import resolve_slicer_sidecar
 
-    preferred = (await get_setting(db, "preferred_slicer")) or "bambu_studio"
-    if preferred == "orcaslicer":
-        configured = await get_setting(db, "orcaslicer_api_url")
-        api_url = (configured or app_settings.slicer_api_url).strip()
-    elif preferred == "bambu_studio":
-        configured = await get_setting(db, "bambu_studio_api_url")
-        api_url = (configured or app_settings.bambu_studio_api_url).strip()
-    else:
+    try:
+        _, api_url = await resolve_slicer_sidecar(
+            db,
+            override=slicer,
+            printer_id=printer_id,
+            require_url=False,
+        )
+    except HTTPException:
         return None
     if not api_url:
         return None
@@ -4148,6 +4153,8 @@ async def get_library_file_filament_requirements(
     plate_id: int | None = None,
     request_id: str | None = None,
     full_slots: bool = False,
+    slicer: str | None = None,
+    printer_id: int | None = None,
     db: AsyncSession = Depends(get_db, scope="function"),
     auth_result: tuple[User | ApiKeyActor | None, bool] = Depends(
         require_ownership_permission(
@@ -4287,6 +4294,8 @@ async def get_library_file_filament_requirements(
                         plate_id=plate_id,
                         file_path=file_path,
                         request_id=request_id,
+                        slicer=slicer,
+                        printer_id=printer_id,
                     )
                     if preview is not None:
                         used_slot_ids = {f["slot_id"] for f in preview}
@@ -4773,21 +4782,18 @@ async def _run_slicer_with_fallback(
         _ensure_preset_compatible_with_printer(fj, presets["printer"], kind="filament") for fj in filament_jsons
     ]
 
-    # Slicer routing — pick the sidecar URL by preferred_slicer.
-    # The per-install URL setting (Settings UI → Slicer card) wins; an
-    # empty value falls back to the SLICER_API_URL / BAMBU_STUDIO_API_URL
-    # env defaults defined in core/config.py.
-    if preferred == "orcaslicer":
-        configured = await get_setting(db, "orcaslicer_api_url")
-        api_url = (configured or app_settings.slicer_api_url).strip()
-    elif preferred == "bambu_studio":
-        configured = await get_setting(db, "bambu_studio_api_url")
-        api_url = (configured or app_settings.bambu_studio_api_url).strip()
-    else:
-        raise HTTPException(
-            status_code=400,
-            detail=f"Unknown preferred_slicer setting: '{preferred}'. Expected 'orcaslicer' or 'bambu_studio'.",
-        )
+    # Slicer routing — request override → printer preference → global default.
+    # URL comes from the matching Settings field, falling back to
+    # SLICER_API_URL / BAMBU_STUDIO_API_URL env defaults in core/config.py.
+    from backend.app.services.slicer_routing import resolve_slicer_sidecar
+
+    _, api_url = await resolve_slicer_sidecar(
+        db,
+        override=request.slicer,
+        printer_id=request.printer_id,
+        require_url=True,
+    )
+    assert api_url is not None  # require_url=True raises on missing URL
 
     # Note: an earlier version of this code stripped Metadata/project_settings.
     # config + model_settings.config + slice_info.config + cut_information.xml

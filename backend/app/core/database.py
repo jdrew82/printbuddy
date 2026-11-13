@@ -4334,6 +4334,9 @@ async def _run_migrations(conn):
         # upgraded PostgreSQL database matches (SQLite cannot drop a default).
         await _safe_execute(conn, "ALTER TABLE printers ALTER COLUMN reconnect_interval_seconds DROP DEFAULT")
 
+    # Migration: Per-printer preferred slicer (bambu_studio | orcaslicer | NULL)
+    await _safe_execute(conn, "ALTER TABLE printers ADD COLUMN preferred_slicer VARCHAR(20)")
+
     # Migration: Add REST/Webhook smart plug fields
     await _safe_execute(conn, "ALTER TABLE smart_plugs ADD COLUMN rest_on_url VARCHAR(500)")
     await _safe_execute(conn, "ALTER TABLE smart_plugs ADD COLUMN rest_on_body TEXT")

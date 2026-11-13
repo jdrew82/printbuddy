@@ -459,6 +459,8 @@ export interface Printer {
   supports_nozzle_flow_type: boolean;
   is_active: boolean;
   auto_archive: boolean;
+  /** Per-printer slicer override; null/undefined ⇒ use Settings preferred_slicer. */
+  preferred_slicer?: 'bambu_studio' | 'orcaslicer' | null;
   reconnect_interval_seconds?: number;
   external_camera_url: string | null;
   external_camera_type: string | null;  // "mjpeg", "rtsp", "snapshot"
@@ -828,6 +830,7 @@ export interface PrinterCreate {
   location?: string | null;
   power_watts?: number | null;
   auto_archive?: boolean;
+  preferred_slicer?: 'bambu_studio' | 'orcaslicer' | null;
   reconnect_interval_seconds?: number;
   // Maintenance Mode flag (#1476). Backend already gates MQTT, queue dispatch,
   // scheduler, metrics and the print picker on this; toggling via PATCH
@@ -2437,6 +2440,10 @@ export interface SliceRequest {
   // values, so they apply on the embedded-settings path too.
   auto_orient?: boolean;
   auto_arrange?: boolean;
+  /** Override which slicer-api sidecar runs this job. */
+  slicer?: 'bambu_studio' | 'orcaslicer' | null;
+  /** Fleet printer whose preferred_slicer applies when slicer is omitted. */
+  printer_id?: number | null;
 }
 
 /** Safe, documented result of POST /settings/test-slicer-connection. */
@@ -7319,11 +7326,17 @@ export const api = {
      * four rows or the user's pick is bound to slot 1 (#2712). Print-time
      * AMS matching must NOT set this — it wants the used-only list. */
     fullSlots?: boolean,
+    opts?: {
+      slicer?: 'bambu_studio' | 'orcaslicer' | null;
+      printer_id?: number | null;
+    },
   ) => {
     const qs = new URLSearchParams();
     if (plateId !== undefined) qs.set('plate_id', String(plateId));
     if (requestId) qs.set('request_id', requestId);
     if (fullSlots) qs.set('full_slots', 'true');
+    if (opts?.slicer) qs.set('slicer', opts.slicer);
+    if (opts?.printer_id != null) qs.set('printer_id', String(opts.printer_id));
     return request<{
       archive_id: number;
       filename: string;
@@ -9426,11 +9439,17 @@ export const api = {
      * four rows or the user's pick is bound to slot 1 (#2712). Print-time
      * AMS matching must NOT set this — it wants the used-only list. */
     fullSlots?: boolean,
+    opts?: {
+      slicer?: 'bambu_studio' | 'orcaslicer' | null;
+      printer_id?: number | null;
+    },
   ) => {
     const qs = new URLSearchParams();
     if (plateId !== undefined) qs.set('plate_id', String(plateId));
     if (requestId) qs.set('request_id', requestId);
     if (fullSlots) qs.set('full_slots', 'true');
+    if (opts?.slicer) qs.set('slicer', opts.slicer);
+    if (opts?.printer_id != null) qs.set('printer_id', String(opts.printer_id));
     return request<{
       file_id: number;
       filename: string;
@@ -9451,9 +9470,17 @@ export const api = {
    * the preview slice runs. Returns null on 404 (sidecar doesn't yet
    * have an entry — early race window — or it expired) so the poller
    * can keep trying. */
-  getPreviewSliceProgress: async (requestId: string): Promise<SliceJobProgress | null> => {
+  getPreviewSliceProgress: async (
+    requestId: string,
+    opts?: { slicer?: 'bambu_studio' | 'orcaslicer' | null },
+  ): Promise<SliceJobProgress | null> => {
     try {
-      return await request<SliceJobProgress>(`/slicer/preview-progress/${encodeURIComponent(requestId)}`);
+      const qs = new URLSearchParams();
+      if (opts?.slicer) qs.set('slicer', opts.slicer);
+      const suffix = qs.toString() ? `?${qs}` : '';
+      return await request<SliceJobProgress>(
+        `/slicer/preview-progress/${encodeURIComponent(requestId)}${suffix}`,
+      );
     } catch {
       return null;
     }
@@ -9590,10 +9617,14 @@ export const api = {
   // `refresh` bypasses the in-process cloud and bundled-preset caches on the
   // backend; the SliceModal's Refresh button passes true so a preset deleted
   // in Bambu Studio or Bambu Handy shows up without the 5-min TTL wait.
-  getSlicerPresets: (options?: { refresh?: boolean }) =>
-    request<UnifiedPresetsResponse>(
-      options?.refresh ? '/slicer/presets?refresh=true' : '/slicer/presets',
-    ),
+  // `slicer` picks which sidecar's Standard presets to list (Bambu vs Orca).
+  getSlicerPresets: (options?: { refresh?: boolean; slicer?: 'bambu_studio' | 'orcaslicer' | null }) => {
+    const qs = new URLSearchParams();
+    if (options?.refresh) qs.set('refresh', 'true');
+    if (options?.slicer) qs.set('slicer', options.slicer);
+    const suffix = qs.toString() ? `?${qs}` : '';
+    return request<UnifiedPresetsResponse>(`/slicer/presets${suffix}`);
+  },
 
   // Slicer Pipelines (#1425) — preset bundles the SliceModal can apply in
   // one click. CRUD is gated on PIPELINES_READ / PIPELINES_WRITE.

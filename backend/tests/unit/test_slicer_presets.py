@@ -1010,23 +1010,23 @@ class TestFetchBundledPresets:
 
     @pytest.mark.asyncio
     async def test_no_sidecar_url_returns_empty(self):
-        sp._bundled_cache = None
-        with patch.object(sp, "_resolve_slicer_api_url", AsyncMock(return_value=None)):
+        sp._bundled_cache = {}
+        with patch.object(sp, "_resolve_slicer_api_url", AsyncMock(return_value=(None, None))):
             slots = await sp._fetch_bundled_presets(MagicMock())
         assert slots == {"printer": [], "process": [], "filament": []}
         # No URL means no useful cache result either — second call should
         # try again (so users who configure a URL mid-session see results).
-        assert sp._bundled_cache is None
+        assert sp._bundled_cache == {}
 
     @pytest.mark.asyncio
     async def test_sidecar_error_returns_empty(self):
-        sp._bundled_cache = None
+        sp._bundled_cache = {}
         svc_mock = MagicMock()
         svc_mock.list_bundled_profiles = AsyncMock(side_effect=sp.SlicerApiError("boom"))
         svc_mock.__aenter__ = AsyncMock(return_value=svc_mock)
         svc_mock.__aexit__ = AsyncMock(return_value=False)
         with (
-            patch.object(sp, "_resolve_slicer_api_url", AsyncMock(return_value="http://nope")),
+            patch.object(sp, "_resolve_slicer_api_url", AsyncMock(return_value=("bambu_studio", "http://nope"))),
             patch.object(sp, "SlicerApiService", return_value=svc_mock),
         ):
             slots = await sp._fetch_bundled_presets(MagicMock())
@@ -1034,7 +1034,7 @@ class TestFetchBundledPresets:
 
     @pytest.mark.asyncio
     async def test_happy_path_shapes_response(self):
-        sp._bundled_cache = None
+        sp._bundled_cache = {}
         svc_mock = MagicMock()
         svc_mock.list_bundled_profiles = AsyncMock(
             return_value={
@@ -1052,7 +1052,7 @@ class TestFetchBundledPresets:
         svc_mock.__aenter__ = AsyncMock(return_value=svc_mock)
         svc_mock.__aexit__ = AsyncMock(return_value=False)
         with (
-            patch.object(sp, "_resolve_slicer_api_url", AsyncMock(return_value="http://ok")),
+            patch.object(sp, "_resolve_slicer_api_url", AsyncMock(return_value=("bambu_studio", "http://ok"))),
             patch.object(sp, "SlicerApiService", return_value=svc_mock),
         ):
             slots = await sp._fetch_bundled_presets(MagicMock())
@@ -1067,16 +1067,21 @@ class TestFetchBundledPresets:
     async def test_cache_hit_skips_sidecar(self):
         """A second call within TTL must serve from the cached entry and not
         re-hit the sidecar HTTP."""
-        sp._bundled_cache = (
-            time.monotonic(),
-            {
-                "printer": [UnifiedPreset(id="Cached", name="Cached", source="standard")],
-                "process": [],
-                "filament": [],
-            },
-        )
+        sp._bundled_cache = {
+            "bambu_studio": (
+                time.monotonic(),
+                {
+                    "printer": [UnifiedPreset(id="Cached", name="Cached", source="standard")],
+                    "process": [],
+                    "filament": [],
+                },
+            )
+        }
         # If `SlicerApiService` is constructed at all we've missed the cache.
-        with patch.object(sp, "SlicerApiService", side_effect=AssertionError("cache miss!")):
+        with (
+            patch.object(sp, "_resolve_slicer_api_url", AsyncMock(return_value=("bambu_studio", "http://ok"))),
+            patch.object(sp, "SlicerApiService", side_effect=AssertionError("cache miss!")),
+        ):
             slots = await sp._fetch_bundled_presets(MagicMock())
         assert slots["printer"][0].name == "Cached"
 
@@ -1085,14 +1090,16 @@ class TestFetchBundledPresets:
         """``refresh=True`` must re-hit the sidecar even when the in-process
         cache is warm — paired with the cloud-cache refresh, this is what
         powers the SliceModal's Refresh button (#1581)."""
-        sp._bundled_cache = (
-            time.monotonic(),
-            {
-                "printer": [UnifiedPreset(id="Stale", name="Stale", source="standard")],
-                "process": [],
-                "filament": [],
-            },
-        )
+        sp._bundled_cache = {
+            "bambu_studio": (
+                time.monotonic(),
+                {
+                    "printer": [UnifiedPreset(id="Stale", name="Stale", source="standard")],
+                    "process": [],
+                    "filament": [],
+                },
+            )
+        }
         svc_mock = MagicMock()
         svc_mock.list_bundled_profiles = AsyncMock(
             return_value={
@@ -1104,7 +1111,7 @@ class TestFetchBundledPresets:
         svc_mock.__aenter__ = AsyncMock(return_value=svc_mock)
         svc_mock.__aexit__ = AsyncMock(return_value=False)
         with (
-            patch.object(sp, "_resolve_slicer_api_url", AsyncMock(return_value="http://ok")),
+            patch.object(sp, "_resolve_slicer_api_url", AsyncMock(return_value=("bambu_studio", "http://ok"))),
             patch.object(sp, "SlicerApiService", return_value=svc_mock),
         ):
             slots = await sp._fetch_bundled_presets(MagicMock(), refresh=True)
@@ -1112,8 +1119,7 @@ class TestFetchBundledPresets:
         assert [p.name for p in slots["printer"]] == ["Fresh"]
         # The fresh result must also be written back to the cache so a
         # subsequent normal (non-refresh) call doesn't re-hit the sidecar.
-        assert sp._bundled_cache is not None
-        assert [p.name for p in sp._bundled_cache[1]["printer"]] == ["Fresh"]
+        assert [p.name for p in sp._bundled_cache["bambu_studio"][1]["printer"]] == ["Fresh"]
 
 
 class TestResolveSlicerApiUrl:
@@ -1138,7 +1144,8 @@ class TestResolveSlicerApiUrl:
             "backend.app.api.routes.settings.get_setting",
             new=fake_get_setting,
         ):
-            url = await sp._resolve_slicer_api_url(MagicMock())
+            slicer, url = await sp._resolve_slicer_api_url(MagicMock())
+        assert slicer == "bambu_studio"
         assert url == "http://bambu-studio-api:3000"
 
     @pytest.mark.asyncio
@@ -1153,7 +1160,8 @@ class TestResolveSlicerApiUrl:
             "backend.app.api.routes.settings.get_setting",
             new=fake_get_setting,
         ):
-            url = await sp._resolve_slicer_api_url(MagicMock())
+            slicer, url = await sp._resolve_slicer_api_url(MagicMock())
+        assert slicer == "orcaslicer"
         assert url == "http://orca-slicer-api:3000"
 
     @pytest.mark.asyncio
@@ -1171,7 +1179,8 @@ class TestResolveSlicerApiUrl:
             "backend.app.api.routes.settings.get_setting",
             new=fake_get_setting,
         ):
-            url = await sp._resolve_slicer_api_url(MagicMock())
+            slicer, url = await sp._resolve_slicer_api_url(MagicMock())
+        assert slicer == "bambu_studio"
         assert url == "http://bambu-default:3000"
 
     @pytest.mark.asyncio
@@ -1188,7 +1197,8 @@ class TestResolveSlicerApiUrl:
             "backend.app.api.routes.settings.get_setting",
             new=fake_get_setting,
         ):
-            url = await sp._resolve_slicer_api_url(MagicMock())
+            slicer, url = await sp._resolve_slicer_api_url(MagicMock())
+        assert slicer is None
         assert url is None
 
 
