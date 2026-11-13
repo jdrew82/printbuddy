@@ -1150,7 +1150,7 @@ export function SliceModal({ source, onClose, defaultAutoArrange = false }: Slic
             <p className="text-xs text-bambu-gray mt-1">
               {t(
                 'slice.slicerHelp',
-                'Which sidecar engine runs this slice. Presets and bundles reload when you change it.',
+                'Which sidecar engine runs this slice. Presets reload when you change it.',
               )}
             </p>
           </div>

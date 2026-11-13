@@ -255,10 +255,7 @@ class SliceRequest(BaseModel):
     )
     printer_id: int | None = Field(
         default=None,
-        description=(
-            "Optional fleet printer id whose preferred_slicer should apply when "
-            "``slicer`` is omitted."
-        ),
+        description=("Optional fleet printer id whose preferred_slicer should apply when ``slicer`` is omitted."),
     )
 
     @field_validator("bed_type")

@@ -4958,7 +4958,7 @@ export default {
     completedToastSplit: 'Sliced {{count}} plates from {{name}}',
     slicing: 'Slicing…',
     slicer: 'Slicer',
-    slicerHelp: 'Which sidecar engine runs this slice. Presets and bundles reload when you change it.',
+    slicerHelp: 'Which sidecar engine runs this slice. Presets reload when you change it.',
     printer: 'Printer profile',
     process: 'Process profile',
     filament: 'Filament profile',

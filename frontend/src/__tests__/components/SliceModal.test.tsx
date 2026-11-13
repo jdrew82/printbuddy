@@ -102,7 +102,8 @@ function renderWithTracker(props: Parameters<typeof SliceModal>[0]) {
 // pipeline combobox so those indices stay stable.
 function presetSelects(): HTMLSelectElement[] {
   return (screen.getAllByRole('combobox') as HTMLSelectElement[]).filter(
-    (el) => el.getAttribute('aria-label') !== 'Apply pipeline',
+    // The slicer-engine picker is not a preset slot.
+    (el) => el.getAttribute('aria-label') !== 'Apply pipeline' && el.id !== 'slice-slicer',
   );
 }
 
@@ -372,6 +373,8 @@ describe('SliceModal', () => {
         // the slot is handed back to the backend's fallback chain rather
         // than being pinned to the picker's displayed default (#2977).
         filament_colours: [''],
+        // Settings default; no fleet printer correlates with this preset.
+        slicer: 'bambu_studio',
       });
     });
     await waitFor(() => expect(onClose).toHaveBeenCalled());
