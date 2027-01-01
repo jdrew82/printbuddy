@@ -4778,7 +4778,6 @@ async def _run_slicer_with_fallback(
     time. Pass None for synchronous routes that aren't tracked by the
     dispatcher.
     """
-    from backend.app.api.routes.settings import get_setting
     from backend.app.services.preset_resolver import resolve_preset_ref
     from backend.app.services.slicer_api import (
         SlicerApiServerError,
@@ -4788,6 +4787,7 @@ async def _run_slicer_with_fallback(
         SlicerTimeoutError,
         get_stall_timeout_seconds,
     )
+    from backend.app.services.slicer_routing import resolve_slicer_sidecar
 
     user: User | None = None
     presets: dict[str, str] = {}
@@ -4799,9 +4799,18 @@ async def _run_slicer_with_fallback(
     if current_user_id is not None:
         user = await db.get(User, current_user_id)
 
-    # Resolve preferred slicer before presets so Orca-only inherits
-    # flattening does not run for Bambu Studio slices.
-    preferred = (await get_setting(db, "preferred_slicer")) or "bambu_studio"
+    # Slicer routing — request override → printer preference → global default.
+    # URL comes from the matching Settings field, falling back to
+    # SLICER_API_URL / BAMBU_STUDIO_API_URL env defaults in core/config.py.
+    # Resolved before the presets because they are prepared for the engine
+    # that runs this slice: inherits flattening is for OrcaSlicer only.
+    slicer_id, api_url = await resolve_slicer_sidecar(
+        db,
+        override=request.slicer,
+        printer_id=request.printer_id,
+        require_url=True,
+    )
+    assert api_url is not None  # require_url=True raises on missing URL
 
     refs = {
         "printer": request.printer_preset,
@@ -4809,13 +4818,13 @@ async def _run_slicer_with_fallback(
     }
     for slot, ref in refs.items():
         assert ref is not None, "schema validator guarantees PresetRef is set"
-        presets[slot] = await resolve_preset_ref(db, user, ref, slot, slicer=preferred)
+        presets[slot] = await resolve_preset_ref(db, user, ref, slot, slicer=slicer_id)
     # Multi-color: resolve each filament slot in plate order. The schema
     # validator backfilled `filament_presets` from the legacy `filament_preset`
     # field for single-color callers, so this list is always non-empty.
     for ref in request.filament_presets:
         assert ref is not None, "schema validator guarantees filament list is non-None"
-        filament_jsons.append(await resolve_preset_ref(db, user, ref, "filament", slicer=preferred))
+        filament_jsons.append(await resolve_preset_ref(db, user, ref, "filament", slicer=slicer_id))
 
     # Give every slot a colour before anything else touches the list, so the
     # unused-slot substitution below propagates a complete profile rather than
@@ -4841,19 +4850,6 @@ async def _run_slicer_with_fallback(
     filament_jsons = [
         _ensure_preset_compatible_with_printer(fj, presets["printer"], kind="filament") for fj in filament_jsons
     ]
-
-    # Slicer routing — request override → printer preference → global default.
-    # URL comes from the matching Settings field, falling back to
-    # SLICER_API_URL / BAMBU_STUDIO_API_URL env defaults in core/config.py.
-    from backend.app.services.slicer_routing import resolve_slicer_sidecar
-
-    _, api_url = await resolve_slicer_sidecar(
-        db,
-        override=request.slicer,
-        printer_id=request.printer_id,
-        require_url=True,
-    )
-    assert api_url is not None  # require_url=True raises on missing URL
 
     # Note: an earlier version of this code stripped Metadata/project_settings.
     # config + model_settings.config + slice_info.config + cut_information.xml
@@ -4935,7 +4931,7 @@ async def _run_slicer_with_fallback(
     embedded_mode = bool(request.use_embedded_settings and is_3mf)
     # The schema takes either slicer's plate names, but Bambu Studio slices a
     # name it does not know as Cool Plate (#3359).
-    if not embedded_mode and preferred == "bambu_studio" and request.bed_type in ORCA_ONLY_BED_TYPES:
+    if not embedded_mode and slicer_id == "bambu_studio" and request.bed_type in ORCA_ONLY_BED_TYPES:
         raise HTTPException(
             status_code=400,
             detail=f"Bambu Studio has no {request.bed_type}. Pick another build plate or slice with OrcaSlicer.",
