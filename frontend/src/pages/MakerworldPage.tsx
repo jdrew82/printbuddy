@@ -11,7 +11,7 @@ import {
   type MakerworldRecentImport,
   type MakerworldResolvedModel,
 } from '../api/client';
-import { openInSlicer, type SlicerType } from '../utils/slicer';
+import { openInSlicer, resolveDesktopSlicer, type SlicerType } from '../utils/slicer';
 import { Button } from '../components/Button';
 import { Card, CardContent, CardHeader } from '../components/Card';
 import { ConfirmModal } from '../components/ConfirmModal';
@@ -20,6 +20,7 @@ import { SourceSnapshotModal } from '../components/SourceSnapshotModal';
 import { Cog } from 'lucide-react';
 import { useAuth } from '../contexts/AuthContext';
 import { useToast } from '../contexts/ToastContext';
+import { useUiSettings } from '../hooks/useUiSettings';
 import { proxyCdn, proxyCdnUrlsInHtml } from '../utils/makerworldCdn';
 
 // MakerWorld's API payloads are passed through as opaque dicts; these helpers
@@ -87,7 +88,9 @@ function useElapsedSeconds(active: boolean): number {
   return elapsed;
 }
 
-export function MakerworldPage() {
+/** ``embedded`` renders it as the MakerWorld tab of the Model Sources page,
+ *  which brings its own page title. */
+export function MakerworldPage({ embedded = false }: { embedded?: boolean } = {}) {
   const { t } = useTranslation();
   const { hasPermission } = useAuth();
   const { showToast } = useToast();
@@ -155,23 +158,25 @@ export function MakerworldPage() {
     queryFn: () => api.getMakerworldRecentImports(10),
   });
 
-  const settingsQuery = useQuery({
-    queryKey: ['settings'],
-    queryFn: () => api.getSettings(),
-  });
+  const settingsQuery = useUiSettings();
   // MakerWorld plates are unsliced project files — they can't be sent
   // directly to a printer. The "slice in slicer" action below imports the
   // 3MF and hands it to the user's configured slicer; from there the
   // slicer's own "send to printer" flow takes over.
-  const preferredSlicer: SlicerType = settingsQuery.data?.preferred_slicer || 'bambu_studio';
+  // API-sidecar slicer (in-app SliceModal) is `preferred_slicer`; desktop
+  // "Open in Slicer" handoff respects the `open_in_slicer` override, falling
+  // back to `preferred_slicer` when unset (#1329). The button label shows
+  // whichever slicer this button actually drives — depends on useSlicerApi.
+  const useSlicerApi = settingsQuery.data?.use_slicer_api ?? false;
+  const apiSlicer: SlicerType = settingsQuery.data?.preferred_slicer || 'bambu_studio';
+  const desktopSlicer: SlicerType = resolveDesktopSlicer(settingsQuery.data?.open_in_slicer, settingsQuery.data?.preferred_slicer);
+  const preferredSlicer: SlicerType = useSlicerApi ? apiSlicer : desktopSlicer;
   const preferredSlicerName =
     preferredSlicer === 'orcaslicer' ? 'OrcaSlicer' : 'Bambu Studio';
-  const useSlicerApi = settingsQuery.data?.use_slicer_api ?? false;
   const makerworldArchiveDetailsDefault =
     settingsQuery.data?.makerworld_archive_details_default ?? false;
   const makerworldCoverThumbnailDefault =
     settingsQuery.data?.makerworld_cover_thumbnail_default ?? false;
-  const canUpdateSettings = hasPermission('settings:update');
 
   useEffect(() => {
     const useCoverThumbnail = makerworldCoverThumbnailDefault;
@@ -179,25 +184,6 @@ export function MakerworldPage() {
     setUseCoverAsThumbnail(useCoverThumbnail);
   }, [makerworldArchiveDetailsDefault, makerworldCoverThumbnailDefault]);
 
-  const importDefaultsMutation = useMutation({
-    mutationFn: (defaults: {
-      makerworld_archive_details_default: boolean;
-      makerworld_cover_thumbnail_default: boolean;
-    }) => api.updateSettings(defaults),
-    onSuccess: (settings) => {
-      queryClient.setQueryData(['settings'], settings);
-      showToast(t('makerworld.importDefaultsSaved'), 'success');
-    },
-    onError: (err: Error) => showToast(err.message || t('makerworld.importDefaultsSaveFailed'), 'error'),
-  });
-
-  const updateImportDefaults = (archiveByDefault: boolean, coverByDefault: boolean) => {
-    if (!canUpdateSettings) return;
-    importDefaultsMutation.mutate({
-      makerworld_archive_details_default: archiveByDefault || coverByDefault,
-      makerworld_cover_thumbnail_default: coverByDefault,
-    });
-  };
   // MakerWorld plates are unsliced project files
   // Slice-via-API modal source. When set, the SliceModal is shown for the
   // referenced library file; it covers MakerWorld's "Slice in <Slicer>" /
@@ -419,9 +405,11 @@ export function MakerworldPage() {
     slicer: 'bambu_studio' | 'orcaslicer',
   ) => {
     // Slicer protocol handlers can't send Authorization headers, so we mint a
-    // short-lived single-use path-embedded token and hand the slicer that URL
+    // short-lived, file-bound path-embedded token and hand the slicer that URL
     // instead of the auth-gated /download endpoint. Mirrors ArchivesPage's
-    // ``openInSlicerWithToken`` pattern.
+    // ``openInSlicerWithToken`` pattern. The token stays valid for its whole
+    // TTL rather than for one fetch -- the slicer is a separate process and
+    // may request the URL more than once (#3029).
     try {
       const { token } = await api.createLibrarySlicerToken(fileId);
       const path = api.getLibrarySlicerDownloadUrl(fileId, token, filename);
@@ -443,10 +431,13 @@ export function MakerworldPage() {
   const selectedProfileCount = selectableProfileIds.filter((profileId) => selectedProfileIds.has(profileId)).length;
   const alreadyImported = (resolved?.already_imported_library_ids.length ?? 0) > 0;
 
-  const hasToken = statusQuery.data?.has_cloud_token ?? false;
   // Only block Print Now / Import actions on an import-capable login.
   // Browse/resolve works anonymously.
   const canDownload = statusQuery.data?.can_download ?? false;
+  // A stored token Bambu has rejected downloads nothing, but it isn't "no
+  // token" either — saying "sign in" to someone who believes they already are
+  // is what made this so confusing. Name the actual state.
+  const signInExpired = statusQuery.data?.sign_in_expired ?? false;
 
   const coverUrl = useMemo(() => pickString(design, 'coverUrl'), [design]);
   const title = pickString(design, 'title');
@@ -455,33 +446,41 @@ export function MakerworldPage() {
   const downloadCount = pickNumber(design, 'downloadCount');
 
   return (
-    <div className="p-4 md:p-8 max-w-screen-2xl space-y-6">
-      <div>
-        <h1 className="text-2xl font-bold text-white flex items-center gap-3">
-          <Globe className="w-7 h-7 text-bambu-green" />
-          {t('makerworld.title')}
-        </h1>
-        <p className="text-bambu-gray mt-1">
-          {t('makerworld.description')}
-        </p>
-      </div>
+    <div className={embedded ? 'space-y-6' : 'p-4 md:p-8 max-w-screen-2xl space-y-6'}>
+      {embedded ? (
+        <p className="text-bambu-gray">{t('makerworld.description')}</p>
+      ) : (
+        <div>
+          <h1 className="text-2xl font-bold text-white flex items-center gap-3">
+            <Globe className="w-7 h-7 text-bambu-green" />
+            {t('makerworld.title')}
+          </h1>
+          <p className="text-bambu-gray mt-1">
+            {t('makerworld.description')}
+          </p>
+        </div>
+      )}
 
       {/* Two-column layout: main flow on the left, sticky "Recent imports"
           sidebar on the right at lg+. Collapses to single column on narrow
           screens (tablet/phone), with the sidebar tucked below the main flow. */}
       <div className="grid gap-6 lg:grid-cols-[1fr_20rem]">
         <div className="space-y-6 min-w-0">
-      {!hasToken && (
+      {!canDownload && (
         <Card className="border-amber-300 dark:border-amber-700 bg-amber-50 dark:bg-amber-900/20">
           <CardContent>
             <div className="flex items-start gap-3 py-2">
               <AlertCircle className="w-5 h-5 text-amber-600 dark:text-amber-400 mt-0.5 shrink-0" />
               <div className="text-sm">
                 <p className="font-medium text-amber-900 dark:text-amber-100">
-                  {t('makerworld.signInRequiredTitle')}
+                  {signInExpired
+                    ? t('makerworld.signInExpiredTitle')
+                    : t('makerworld.signInRequiredTitle')}
                 </p>
                 <p className="text-amber-800 dark:text-amber-200 mt-1">
-                  {t('makerworld.signInRequiredBody')}{' '}
+                  {signInExpired
+                    ? t('makerworld.signInExpiredBody')
+                    : t('makerworld.signInRequiredBody')}{' '}
                   <Link to="/profiles" className="underline">
                     {t('makerworld.openCloudSettings')}
                   </Link>
@@ -602,7 +601,8 @@ export function MakerworldPage() {
                     .filter((f) => !(f.is_external && f.external_readonly))
                     .flatMap((f) => flattenFolderTree(f))
                     .map(({ folder, depth }) => (
-                      <option key={folder.id} value={folder.id}>
+                      // Listed for the tree's shape; only own and shared folders take imports (#3201).
+                      <option key={folder.id} value={folder.id} disabled={folder.can_write === false}>
                         {`${'— '.repeat(depth)}${folder.name}`}
                       </option>
                     ))}
@@ -951,60 +951,6 @@ export function MakerworldPage() {
             reachable while browsing long plate lists. Vertical list here,
             not the horizontal scroll we used in the bottom-of-page layout. */}
         <aside className="lg:sticky lg:top-6 lg:self-start min-w-0 space-y-4">
-          <Card>
-            <CardHeader>
-              <h2 className="text-base font-semibold">{t('makerworld.importDefaults')}</h2>
-            </CardHeader>
-            <CardContent>
-              <div className="space-y-3 text-sm">
-                <p className="text-xs text-gray-500 dark:text-gray-400">
-                  {t('makerworld.importDefaultsDescription')}
-                </p>
-                <label className="flex cursor-pointer items-start gap-3">
-                  <input
-                    type="checkbox"
-                    aria-label={t('makerworld.archiveDetailsDefaultControl')}
-                    checked={makerworldArchiveDetailsDefault}
-                    onChange={(event) =>
-                      updateImportDefaults(
-                        event.target.checked,
-                        event.target.checked ? makerworldCoverThumbnailDefault : false,
-                      )
-                    }
-                    disabled={!canUpdateSettings || importDefaultsMutation.isPending}
-                    className="mt-0.5 h-4 w-4 rounded border-gray-400 text-bambu-green focus:ring-bambu-green"
-                  />
-                  <span>
-                    <span className="block font-medium">{t('makerworld.archiveDetailsByDefault')}</span>
-                    <span className="block text-xs text-gray-500 dark:text-gray-400">
-                      {t('makerworld.archiveDetailsByDefaultDescription')}
-                    </span>
-                  </span>
-                </label>
-                <label className="flex cursor-pointer items-start gap-3">
-                  <input
-                    type="checkbox"
-                    aria-label={t('makerworld.coverThumbnailDefaultControl')}
-                    checked={makerworldCoverThumbnailDefault}
-                    onChange={(event) =>
-                      updateImportDefaults(
-                        makerworldArchiveDetailsDefault,
-                        event.target.checked,
-                      )
-                    }
-                    disabled={!canUpdateSettings || importDefaultsMutation.isPending}
-                    className="mt-0.5 h-4 w-4 rounded border-gray-400 text-bambu-green focus:ring-bambu-green"
-                  />
-                  <span>
-                    <span className="block font-medium">{t('makerworld.useCoverAsThumbnailByDefault')}</span>
-                    <span className="block text-xs text-gray-500 dark:text-gray-400">
-                      {t('makerworld.useCoverAsThumbnailByDefaultDescription')}
-                    </span>
-                  </span>
-                </label>
-              </div>
-            </CardContent>
-          </Card>
           {recentQuery.data && recentQuery.data.length > 0 && (
             <Card>
               <CardHeader>

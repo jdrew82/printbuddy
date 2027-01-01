@@ -1,10 +1,11 @@
-import { useState, useEffect } from 'react';
+import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { useTranslation } from 'react-i18next';
 import {
   X,
   Folder,
   File,
+  ChevronDown,
   ChevronLeft,
   Trash2,
   Loader2,
@@ -26,11 +27,12 @@ import {
 } from 'lucide-react';
 import { api, type PrinterProvider } from '../api/client';
 import { parseUTCDate } from '../utils/date';
+import { getPrinterIdsWithSpoolAssignment } from '../utils/spoolAssignments';
 import { Button } from './Button';
 import { PrintModal } from './PrintModal';
 import { ConfirmModal } from './ConfirmModal';
 import { ModelViewer } from './ModelViewer';
-import { GcodeViewer } from './GcodeViewer';
+import { GcodeToolpathViewer } from './GcodeToolpathViewer';
 import type { PlateMetadata } from '../types/plates';
 import { useToast } from '../contexts/ToastContext';
 import { ElegooCc1StartOptions } from './ElegooCc1StartOptions';
@@ -228,7 +230,7 @@ function PrinterFileViewerModal({ printerId, filePath, filename, onClose }: Prin
               </div>
             </div>
           ) : activeTab === 'gcode' && hasGcode ? (
-            <GcodeViewer
+            <GcodeToolpathViewer
               gcodeUrl={api.getPrinterFileGcodeUrl(printerId, filePath)}
               className="w-full h-full"
             />
@@ -305,9 +307,13 @@ export function FileManagerModal({ printerId, printerName, printerProvider, prin
   const [filePendingSpoolConfirmation, setFilePendingSpoolConfirmation] = useState<{ path: string; name: string; options?: { bed_levelling?: boolean; print_platform_type?: ElegooPrintPlatformType } } | null>(null);
   const [elegooHeatedBedLevelling, setElegooHeatedBedLevelling] = useState(true);
   const [elegooPrintPlatformType, setElegooPrintPlatformType] = useState<ElegooPrintPlatformType>(0);
-  const isPrusaPrinter = printerProvider === 'prusalink' || printerProvider === 'prusaconnect';
+  const isBambuPrinter = !printerProvider || printerProvider === 'bambu';
+  const isPrusaPrinter = printerProvider === 'prusalink' || printerProvider === 'prusaconnect' || printerProvider === 'prusaconnectlocal';
   const isPrusaLinkPrinter = printerProvider === 'prusalink';
   const isElegooSDCPPrinter = isElegooCc1Printer(printerProvider, printerModel);
+  const storageSelectId = useId();
+  const selectionAnchorRef = useRef<string | null>(null);
+  const downloadAbortRef = useRef<AbortController | null>(null);
 
   // Close on Escape key
   useEffect(() => {
@@ -331,7 +337,30 @@ export function FileManagerModal({ printerId, printerName, printerProvider, prin
   });
 
   const availableStorages = storageData?.storages?.filter((storage) => storage.available) || [];
-  const activeStorage = isPrusaLinkPrinter ? selectedStorage : null;
+  const hasBambuStorages = isBambuPrinter && (storageData?.storages?.length ?? 0) > 1;
+  // Keep Bambu's default External storage as null on the wire so opening the
+  // modal does not refetch FTPS once GET /storage resolves with `storages`.
+  const activeStorage = isPrusaLinkPrinter
+    ? selectedStorage
+    : hasBambuStorages && selectedStorage === 'internal'
+      ? 'internal'
+      : null;
+  const activeStorageId = isPrusaLinkPrinter
+    ? selectedStorage
+    : hasBambuStorages
+      ? selectedStorage || 'external'
+      : null;
+  const activeStorageEntry = activeStorageId
+    ? storageData?.storages?.find((storage) => storage.id === activeStorageId)
+    : undefined;
+  const isInternalStorage = hasBambuStorages && selectedStorage === 'internal';
+  const isReadOnlyStorage = Boolean(activeStorageEntry?.read_only) || isInternalStorage;
+  const displayedUsedBytes = isInternalStorage
+    ? (activeStorageEntry?.used_bytes ?? null)
+    : (storageData?.used_bytes ?? null);
+  const displayedFreeBytes = isInternalStorage
+    ? (activeStorageEntry?.free_bytes ?? null)
+    : (storageData?.free_bytes ?? null);
 
   useEffect(() => {
     if (!isPrusaLinkPrinter || selectedStorage || availableStorages.length === 0) return;
@@ -345,6 +374,52 @@ export function FileManagerModal({ printerId, printerName, printerProvider, prin
     enabled: !isPrusaLinkPrinter || availableStorages.length === 0 || Boolean(activeStorage),
   });
 
+  const visibleFiles = useMemo(() => [...(data?.files ?? [])]
+    .filter((file) => !searchQuery || file.name.toLowerCase().includes(searchQuery.toLowerCase()))
+    .sort((a, b) => {
+      if (a.is_directory && !b.is_directory) return -1;
+      if (!a.is_directory && b.is_directory) return 1;
+
+      switch (sortBy) {
+        case 'name-asc':
+          return a.name.localeCompare(b.name);
+        case 'name-desc':
+          return b.name.localeCompare(a.name);
+        case 'size-asc':
+          return a.size - b.size;
+        case 'size-desc':
+          return b.size - a.size;
+        case 'date-asc': {
+          const aTime = a.mtime ? parseUTCDate(a.mtime)?.getTime() ?? 0 : 0;
+          const bTime = b.mtime ? parseUTCDate(b.mtime)?.getTime() ?? 0 : 0;
+          return aTime - bTime;
+        }
+        case 'date-desc': {
+          const aTime = a.mtime ? parseUTCDate(a.mtime)?.getTime() ?? 0 : 0;
+          const bTime = b.mtime ? parseUTCDate(b.mtime)?.getTime() ?? 0 : 0;
+          return bTime - aTime;
+        }
+        default:
+          return a.name.localeCompare(b.name);
+      }
+    }), [data?.files, searchQuery, sortBy]);
+
+  // Drop selections the user can no longer see -- but only when the listing is
+  // real. An unreachable printer answers with an empty file list and a warning,
+  // and treating that as "those files are gone" would throw away a selection
+  // the user made moments ago because one poll happened to fail.
+  const listingIsReal = !!data && !data.warnings?.length;
+  useEffect(() => {
+    if (!listingIsReal) return;
+    const visiblePaths = new Set(visibleFiles.filter(file => !file.is_directory).map(file => file.path));
+    setSelectedFiles(current => new Set([...current].filter(path => visiblePaths.has(path))));
+    if (selectionAnchorRef.current && !visiblePaths.has(selectionAnchorRef.current)) {
+      selectionAnchorRef.current = null;
+    }
+  }, [visibleFiles, listingIsReal]);
+
+  useEffect(() => () => downloadAbortRef.current?.abort(), []);
+
   const deleteMutation = useMutation({
     mutationFn: async (paths: string[]) => {
       // Delete files one by one
@@ -356,6 +431,7 @@ export function FileManagerModal({ printerId, printerName, printerProvider, prin
       showToast(t('printerFiles.toast.filesDeleted', { count: filesToDelete.length }));
       queryClient.invalidateQueries({ queryKey: ['printerFiles', printerId] });
       setSelectedFiles(new Set());
+      selectionAnchorRef.current = null;
       setFilesToDelete([]);
     },
     onError: (error: Error) => {
@@ -366,6 +442,7 @@ export function FileManagerModal({ printerId, printerName, printerProvider, prin
   const navigateToFolder = (path: string) => {
     setCurrentPath(path);
     setSelectedFiles(new Set());
+    selectionAnchorRef.current = null;
   };
 
   const navigateUp = () => {
@@ -374,13 +451,30 @@ export function FileManagerModal({ printerId, printerName, printerProvider, prin
     parts.pop();
     setCurrentPath(parts.length ? '/' + parts.join('/') : '/');
     setSelectedFiles(new Set());
+    selectionAnchorRef.current = null;
   };
 
   const toggleFileSelection = (path: string, e: React.MouseEvent) => {
     e.stopPropagation();
+    const selectablePaths = visibleFiles.filter(file => !file.is_directory).map(file => file.path);
+    const anchorIndex = selectionAnchorRef.current
+      ? selectablePaths.indexOf(selectionAnchorRef.current)
+      : -1;
+    const targetIndex = selectablePaths.indexOf(path);
+    const extendsRange = e.shiftKey && anchorIndex !== -1 && targetIndex !== -1;
+
+    // Moved out of the state updater deliberately: React may run an updater
+    // more than once, and a ref assignment is not the kind of thing that
+    // survives being replayed by accident.
+    if (!extendsRange) selectionAnchorRef.current = path;
+
     setSelectedFiles(prev => {
       const next = new Set(prev);
-      if (next.has(path)) {
+      if (extendsRange) {
+        const start = Math.min(anchorIndex, targetIndex);
+        const end = Math.max(anchorIndex, targetIndex);
+        selectablePaths.slice(start, end + 1).forEach(rangePath => next.add(rangePath));
+      } else if (next.has(path)) {
         next.delete(path);
       } else {
         next.add(path);
@@ -390,48 +484,57 @@ export function FileManagerModal({ printerId, printerName, printerProvider, prin
   };
 
   const selectAllFiles = () => {
-    if (!data?.files) return;
-    const filePaths = data.files
-      .filter(f => !f.is_directory && (!searchQuery || f.name.toLowerCase().includes(searchQuery.toLowerCase())))
-      .map(f => f.path);
+    const filePaths = visibleFiles.filter(file => !file.is_directory).map(file => file.path);
     setSelectedFiles(new Set(filePaths));
+    selectionAnchorRef.current = null;
   };
 
   const deselectAllFiles = () => {
     setSelectedFiles(new Set());
+    selectionAnchorRef.current = null;
   };
 
   const handleDownload = async () => {
     if (selectedFiles.size === 0) return;
 
-    const paths = Array.from(selectedFiles);
+    const paths = visibleFiles.filter(file => !file.is_directory && selectedFiles.has(file.path)).map(file => file.path);
+    if (paths.length === 0) return;
+    const controller = new AbortController();
+    downloadAbortRef.current = controller;
 
-    if (paths.length === 1) {
-      // Single file - direct download with auth
-      api.downloadPrinterFile(printerId, paths[0]).catch((err) => {
-        console.error('Printer file download failed:', err);
-      });
-      setSelectedFiles(new Set());
-      return;
-    }
-
-    // Multiple files - download as ZIP
     setDownloadProgress({ current: 0, total: paths.length });
     try {
-      const blob = await api.downloadPrinterFilesAsZip(printerId, paths);
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = `${printerName.replace(/[^a-zA-Z0-9]/g, '_')}-files.zip`;
-      document.body.appendChild(a);
-      a.click();
-      document.body.removeChild(a);
-      URL.revokeObjectURL(url);
-      showToast(`Downloaded ${paths.length} files as ZIP`);
+      const sizes = Object.fromEntries(paths.map(path => [
+        path,
+        data?.files.find(file => file.path === path)?.size ?? 0,
+      ]));
+      const result = await api.downloadPrinterFilesAsZip(
+        printerId,
+        paths,
+        sizes,
+        paths.length === 1
+          ? data?.files.find(file => file.path === paths[0])?.name ?? 'printer-file'
+          : `${printerName.replace(/[^a-zA-Z0-9]/g, '_')}-files.zip`,
+        paths.length > 1,
+        controller.signal,
+        (completed, total) => setDownloadProgress({ current: completed, total }),
+      );
+      if (result.failed > 0) {
+        showToast(t('printerFiles.zipPartial', {
+          successful: result.successful,
+          total: result.requested,
+        }), 'warning');
+      } else {
+        showToast(t('printerFiles.zipStarted', { count: result.successful }));
+      }
       setSelectedFiles(new Set());
+      selectionAnchorRef.current = null;
     } catch (error) {
-      showToast(`Download failed: ${error instanceof Error ? error.message : 'Unknown error'}`, 'error');
+      showToast(t('printerFiles.downloadFailed', {
+        error: error instanceof Error ? error.message : t('printerFiles.unknownError'),
+      }), 'error');
     } finally {
+      if (downloadAbortRef.current === controller) downloadAbortRef.current = null;
       setDownloadProgress(null);
     }
   };
@@ -451,8 +554,16 @@ export function FileManagerModal({ printerId, printerName, printerProvider, prin
     return file;
   };
 
+  const handleStorageChange = (nextStorage: string) => {
+    setSelectedStorage(nextStorage || null);
+    setCurrentPath('/');
+    setSelectedFiles(new Set());
+    setSearchQuery('');
+    selectionAnchorRef.current = null;
+  };
+
   const handleUploadToPrinter = async (file: File | null | undefined) => {
-    if (!file) return;
+    if (!file || isReadOnlyStorage) return;
     if (!isPrintableFile(file.name)) {
       showToast('Unsupported printer file. Use .gcode, .bgcode, .gco, .g or sliced .3mf files.', 'error');
       return;
@@ -510,11 +621,11 @@ export function FileManagerModal({ printerId, printerName, printerProvider, prin
     skipSpoolConfirmation = false,
   ) => {
     if (!skipSpoolConfirmation) {
-      const [settings, assignments] = await Promise.all([
+      const [settings, printersWithSpool] = await Promise.all([
         api.getSettings(),
-        api.getAssignments(printerId),
+        getPrinterIdsWithSpoolAssignment(printerId),
       ]);
-      if (settings.warn_on_missing_spool_assignment !== false && assignments.length === 0) {
+      if (settings.warn_on_missing_spool_assignment !== false && !printersWithSpool.has(printerId)) {
         setFilePendingSpoolConfirmation({ path: file.path, name: file.name, options });
         return;
       }
@@ -533,6 +644,7 @@ export function FileManagerModal({ printerId, printerName, printerProvider, prin
   };
 
   const handlePrintSelectedFile = async () => {
+    if (isInternalStorage) return;
     const file = selectedPrintableFile();
     if (!file) return;
     if (isElegooSDCPPrinter) {
@@ -551,22 +663,33 @@ export function FileManagerModal({ printerId, printerName, printerProvider, prin
   };
 
   const handleDelete = () => {
-    if (selectedFiles.size === 0) return;
-    setFilesToDelete(Array.from(selectedFiles));
+    if (selectedFiles.size === 0 || isReadOnlyStorage) return;
+    setFilesToDelete(
+      visibleFiles.filter(file => !file.is_directory && selectedFiles.has(file.path)).map(file => file.path),
+    );
   };
 
-  // Quick navigation buttons for common directories
-  const quickDirs = [
-    { path: '/', label: 'Root' },
-    { path: '/cache', label: 'Cache' },
-    { path: '/model', label: 'Models' },
-    { path: '/timelapse', label: 'Timelapse' },
-  ];
+  // Quick navigation buttons for common directories. Internal eMMC on Bambu
+  // tunnel printers only lists models (history + built-in), while OctoPrint's
+  // upload folder has no fixed sub-directories.
+  const quickDirs = isInternalStorage
+    ? [
+        { path: '/', label: t('printerFiles.internalAll') },
+        { path: '/history', label: t('printerFiles.internalHistory') },
+        { path: '/bbl', label: t('printerFiles.internalBuiltIn') },
+      ]
+    : printerProvider === 'octoprint'
+      ? [{ path: '/', label: 'Root' }]
+      : [
+          { path: '/', label: 'Root' },
+          { path: '/cache', label: 'Cache' },
+          { path: '/model', label: 'Models' },
+          { path: '/timelapse', label: 'Timelapse' },
+        ];
 
   return (
     <div
       className="fixed inset-0 bg-black/50 flex items-center justify-center z-50 p-4"
-      onClick={onClose}
     >
       <div
         className="w-full max-w-3xl max-h-[85vh] flex flex-col bg-bambu-dark-secondary rounded-xl border border-bambu-dark-tertiary overflow-hidden"
@@ -583,20 +706,21 @@ export function FileManagerModal({ printerId, printerName, printerProvider, prin
             </div>
             <div className="flex items-center gap-4">
               {/* Storage info */}
-              {storageData && (storageData.used_bytes != null || storageData.free_bytes != null) && (
+              {(displayedUsedBytes != null || displayedFreeBytes != null) && (
                 <div className="text-sm text-bambu-gray flex items-center gap-2">
-                  {storageData.used_bytes != null && (
-                    <span>{t('printerFiles.storageUsed')} {formatStorageSize(storageData.used_bytes)}</span>
+                  {displayedUsedBytes != null && (
+                    <span>{t('printerFiles.storageUsed')} {formatStorageSize(displayedUsedBytes)}</span>
                   )}
-                  {storageData.used_bytes != null && storageData.free_bytes != null && (
+                  {displayedUsedBytes != null && displayedFreeBytes != null && (
                     <span className="text-bambu-dark-tertiary">|</span>
                   )}
-                  {storageData.free_bytes != null && (
-                    <span>{t('printerFiles.storageFree')} {formatStorageSize(storageData.free_bytes)}</span>
+                  {displayedFreeBytes != null && (
+                    <span>{t('printerFiles.storageFree')} {formatStorageSize(displayedFreeBytes)}</span>
                   )}
                 </div>
               )}
               <button
+                type="button"
                 onClick={onClose}
                 className="text-bambu-gray hover:text-white transition-colors"
                 title="Close file manager"
@@ -608,32 +732,43 @@ export function FileManagerModal({ printerId, printerName, printerProvider, prin
           </div>
 
         {/* Quick Navigation */}
-        <div className="flex items-center gap-2 p-3 border-b border-bambu-dark-tertiary bg-bambu-dark/50 flex-shrink-0">
-          {isPrusaLinkPrinter && storageData?.storages?.length ? (
-            <div className="flex items-center gap-2">
-              <span className="text-xs text-bambu-gray">Storage</span>
-              <select
-                value={selectedStorage || ''}
-                onChange={(event) => {
-                  setSelectedStorage(event.target.value || null);
-                  setCurrentPath('/');
-                  setSelectedFiles(new Set());
-                  setSearchQuery('');
-                }}
-                className="appearance-none bg-bambu-dark border border-bambu-dark-tertiary rounded-lg text-white text-sm py-1.5 pl-2 pr-6 focus:border-bambu-green focus:outline-none cursor-pointer"
-                aria-label="Storage"
-              >
-                {storageData.storages.map((storage) => (
-                  <option key={storage.id} value={storage.id} disabled={!storage.available}>
-                    {storage.type || storage.name || storage.id}{!storage.available ? ' — not connected' : ''}
-                  </option>
-                ))}
-              </select>
+        <div className="flex flex-wrap items-center gap-2 p-3 border-b border-bambu-dark-tertiary bg-bambu-dark/50 flex-shrink-0">
+          {(isPrusaLinkPrinter || hasBambuStorages) && storageData?.storages?.length ? (
+            <div className="flex items-center gap-1.5">
+              <label htmlFor={storageSelectId} className="text-xs text-bambu-gray">
+                {t('printerFiles.storage')}
+              </label>
+              <div className="relative">
+                <select
+                  id={storageSelectId}
+                  value={isPrusaLinkPrinter ? (selectedStorage || '') : (selectedStorage || 'external')}
+                  onChange={(event) => handleStorageChange(event.target.value)}
+                  className="appearance-none bg-bambu-dark border border-bambu-dark-tertiary rounded-lg text-white text-sm py-1.5 pl-2.5 pr-7 focus:border-bambu-green focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-bambu-green/60 cursor-pointer"
+                >
+                  {storageData.storages.map((storage) => (
+                    <option key={storage.id} value={storage.id} disabled={!storage.available}>
+                      {isPrusaLinkPrinter
+                        ? `${storage.type || storage.name || storage.id}${!storage.available ? ' — not connected' : ''}`
+                        : storage.id === 'external'
+                          ? t('printerFiles.storageExternal')
+                          : storage.id === 'internal'
+                            ? t('printerFiles.storageInternal')
+                            : (storage.name || storage.type || storage.id)}
+                    </option>
+                  ))}
+                </select>
+                <ChevronDown
+                  className="pointer-events-none absolute right-2 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-bambu-gray"
+                  aria-hidden="true"
+                />
+              </div>
             </div>
-          ) : (
+          ) : null}
+          {!(isPrusaLinkPrinter && storageData?.storages?.length) && (
             quickDirs.map((dir) => (
               <button
                 key={dir.path}
+                type="button"
                 onClick={() => {
                   navigateToFolder(dir.path);
                   setSearchQuery('');
@@ -676,15 +811,23 @@ export function FileManagerModal({ printerId, printerName, printerProvider, prin
             </select>
           </div>
           <label
-            aria-label="Upload printable file"
-            className={`inline-flex items-center justify-center rounded-lg border border-bambu-dark-tertiary px-3 py-1.5 text-sm transition-colors ${uploadingFile ? 'opacity-60 cursor-wait' : 'cursor-pointer hover:border-bambu-green text-bambu-gray hover:text-white'}`}
+            aria-label={t('printerFiles.uploadPrintableFile')}
+            aria-disabled={uploadingFile || uploadingFirmware || isReadOnlyStorage || undefined}
+            title={isReadOnlyStorage ? t('printerFiles.internalReadOnlyHint') : t('printerFiles.uploadPrintableFile')}
+            className={`inline-flex items-center justify-center rounded-lg border border-bambu-dark-tertiary px-3 py-1.5 text-sm transition-colors ${
+              uploadingFile
+                ? 'opacity-60 cursor-wait'
+                : isReadOnlyStorage
+                  ? 'opacity-50 cursor-not-allowed text-bambu-gray'
+                  : 'cursor-pointer hover:border-bambu-green text-bambu-gray hover:text-white'
+            }`}
           >
             {uploadingFile ? <Loader2 className="w-4 h-4 animate-spin" /> : <Upload className="w-4 h-4" />}
             <input
               type="file"
               className="hidden"
               accept=".gcode,.gco,.g,.bgcode,.3mf"
-              disabled={uploadingFile || uploadingFirmware}
+              disabled={uploadingFile || uploadingFirmware || isReadOnlyStorage}
               onChange={(event) => {
                 const file = event.target.files?.[0];
                 event.currentTarget.value = '';
@@ -717,6 +860,8 @@ export function FileManagerModal({ printerId, printerName, printerProvider, prin
             size="sm"
             onClick={() => refetch()}
             disabled={isLoading || (isPrusaLinkPrinter && availableStorages.length > 0 && !activeStorage)}
+            aria-label={t('common.refresh')}
+            title={t('common.refresh')}
           >
             <RefreshCw className={`w-4 h-4 ${isLoading ? 'animate-spin' : ''}`} />
           </Button>
@@ -733,7 +878,14 @@ export function FileManagerModal({ printerId, printerName, printerProvider, prin
             >
               <ChevronLeft className="w-4 h-4" />
             </button>
-            <span className="text-bambu-gray font-mono">{activeStorage ? `/${activeStorage}${currentPath}` : currentPath}</span>
+            <span className="text-bambu-gray font-mono">
+              {isInternalStorage ? `${t('printerFiles.internalPrefix')}${currentPath}` : activeStorage ? `/${activeStorage}${currentPath}` : currentPath}
+            </span>
+            {isReadOnlyStorage && (
+              <span className="ml-auto inline-flex items-center rounded-full border border-bambu-dark-tertiary bg-bambu-dark-secondary px-2 py-0.5 text-xs text-bambu-gray">
+                {t('printerFiles.readOnly')}
+              </span>
+            )}
           </div>
 
         {/* File list */}
@@ -746,47 +898,21 @@ export function FileManagerModal({ printerId, printerName, printerProvider, prin
               <div className="text-center py-12 text-bambu-gray">
                 No PrusaLink storage is currently available. Insert USB storage and refresh.
               </div>
+            ) : data?.warnings?.includes('printer_unavailable') ? (
+              <div className="text-center py-12 text-amber-600 dark:text-amber-400">
+                {t('printerFiles.printerUnavailable')}
+              </div>
+            ) : data?.warnings?.includes('listing_timed_out') ? (
+              <div className="text-center py-12 text-amber-600 dark:text-amber-400">
+                {t('printerFiles.listingTimedOut')}
+              </div>
             ) : !data?.files?.length ? (
               <div className="text-center py-12 text-bambu-gray">
-                No files in this directory
+                {t('printerFiles.noFiles')}
               </div>
             ) : (
               <div className="space-y-1">
-                {/* Filter and sort: directories first, then files with selected sort */}
-                {[...data.files]
-                  .filter((file) =>
-                    !searchQuery || file.name.toLowerCase().includes(searchQuery.toLowerCase())
-                  )
-                  .sort((a, b) => {
-                    // Directories always first
-                    if (a.is_directory && !b.is_directory) return -1;
-                    if (!a.is_directory && b.is_directory) return 1;
-
-                    // Apply selected sort within same type
-                    switch (sortBy) {
-                      case 'name-asc':
-                        return a.name.localeCompare(b.name);
-                      case 'name-desc':
-                        return b.name.localeCompare(a.name);
-                      case 'size-asc':
-                        return a.size - b.size;
-                      case 'size-desc':
-                        return b.size - a.size;
-                      case 'date-asc': {
-                        const aTime = a.mtime ? parseUTCDate(a.mtime)?.getTime() ?? 0 : 0;
-                        const bTime = b.mtime ? parseUTCDate(b.mtime)?.getTime() ?? 0 : 0;
-                        return aTime - bTime;
-                      }
-                      case 'date-desc': {
-                        const aTime = a.mtime ? parseUTCDate(a.mtime)?.getTime() ?? 0 : 0;
-                        const bTime = b.mtime ? parseUTCDate(b.mtime)?.getTime() ?? 0 : 0;
-                        return bTime - aTime;
-                      }
-                      default:
-                        return a.name.localeCompare(b.name);
-                    }
-                  })
-                  .map((file) => {
+                {visibleFiles.map((file) => {
                     const FileIcon = getFileIcon(file.name, file.is_directory);
                     const isSelected = selectedFiles.has(file.path);
                     const lowerName = file.name.toLowerCase();
@@ -804,9 +930,11 @@ export function FileManagerModal({ printerId, printerName, printerProvider, prin
                             ? 'bg-bambu-green/20 border border-bambu-green/50'
                             : 'hover:bg-bambu-dark-tertiary'
                         }`}
-                        onClick={() => {
+                        onClick={(event) => {
                           if (file.is_directory) {
                             navigateToFolder(file.path);
+                          } else {
+                            toggleFileSelection(file.path, event);
                           }
                         }}
                       >
@@ -815,6 +943,10 @@ export function FileManagerModal({ printerId, printerName, printerProvider, prin
                           <button
                             onClick={(e) => toggleFileSelection(file.path, e)}
                             className="flex-shrink-0 text-bambu-gray hover:text-white"
+                            aria-label={t(isSelected ? 'printerFiles.deselectFile' : 'printerFiles.selectFile', {
+                              name: file.name,
+                            })}
+                            title={t('printerFiles.shiftSelectHint')}
                           >
                             {isSelected ? (
                               <CheckSquare className="w-5 h-5 text-bambu-green" />
@@ -888,8 +1020,9 @@ export function FileManagerModal({ printerId, printerName, printerProvider, prin
           <div className="flex gap-2">
             <Button
               variant="secondary"
-              disabled={!selectedPrintableFile() || startingFile}
+              disabled={!selectedPrintableFile() || startingFile || isInternalStorage}
               onClick={handlePrintSelectedFile}
+              title={isInternalStorage ? t('printerFiles.internalPrintUnsupportedHint') : undefined}
             >
               {startingFile ? <Loader2 className="w-4 h-4 animate-spin" /> : <Play className="w-4 h-4" />}
               Print
@@ -922,9 +1055,10 @@ export function FileManagerModal({ printerId, printerName, printerProvider, prin
             )}
             <Button
               variant="secondary"
-              disabled={selectedFiles.size === 0 || deleteMutation.isPending}
+              disabled={selectedFiles.size === 0 || deleteMutation.isPending || isReadOnlyStorage}
               onClick={handleDelete}
-              className="text-red-400 hover:text-red-300"
+              title={isReadOnlyStorage ? t('printerFiles.internalReadOnlyHint') : undefined}
+              className="text-red-700 hover:text-red-800 dark:text-red-400 dark:hover:text-red-300"
             >
               {deleteMutation.isPending ? (
                 <Loader2 className="w-4 h-4 animate-spin" />
@@ -1027,7 +1161,7 @@ export function FileManagerModal({ printerId, printerName, printerProvider, prin
 
       {queuedLibraryFile && (
         <PrintModal
-          mode="add-to-queue"
+          mode="create"
           libraryFileId={queuedLibraryFile.id}
           archiveName={queuedLibraryFile.filename}
           initialSelectedPrinterIds={[printerId]}

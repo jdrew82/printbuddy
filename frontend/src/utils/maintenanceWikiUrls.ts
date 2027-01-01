@@ -4,8 +4,11 @@
  * Model families:
  *   - X1, P1         → carbon rods
  *   - P2S, X2D       → hardened steel rods (X2D shares P2S's gantry — #988)
+ *   - P3C            → hardened steel rods, with its own axis and belt pages (#90)
  *   - A1, A1 Mini    → linear rails (Y axis)
  *   - H2D, H2C, H2S  → linear rails (X-axis lubrication)
+ *   - H3C            → its own tasks carry their wiki links; only the shared
+ *                      tasks (belt tension) resolve here
  *
  * Returns null when no wiki page applies (e.g. "Clean Carbon Rods" on an H2D),
  * which the caller renders as a task with no clickable help link.
@@ -21,19 +24,23 @@ export function getMaintenanceWikiUrl(typeName: string, printerModel: string | n
   const isH2C = model.includes('H2C');
   const isH2S = model.includes('H2S');
   const isH2 = isH2D || isH2C || isH2S;
+  const isH3C = model.includes('H3C') || model === 'N10';
   const isP2S = model.includes('P2S');
   const isX2D = model.includes('X2D');
+  const isP3C = model.includes('P3C') || model === 'N11';
   // X2D shares the hardened steel rod hardware and belt layout with P2S,
   // so its maintenance routes use the P2S wiki pages until dedicated
   // X2D pages are published by Bambu Lab.
-  const isSteelRod = isP2S || isX2D;
+  const isSteelRod = isP2S || isX2D || isP3C;
 
   switch (typeName) {
     case 'Lubricate Steel Rods':
+      if (isP3C) return 'https://wiki.bambulab.com/en/p3c/maintenance/lubricate-x-y-z-axis';
       if (isSteelRod) return 'https://wiki.bambulab.com/en/p2s/maintenance/lubricate-x-y-z-axis';
       return null;
 
     case 'Clean Steel Rods':
+      if (isP3C) return 'https://wiki.bambulab.com/en/p3c/maintenance/lubricate-x-y-z-axis';
       if (isSteelRod) return 'https://wiki.bambulab.com/en/p2s/maintenance/lubricate-x-y-z-axis';
       return null;
 
@@ -51,14 +58,16 @@ export function getMaintenanceWikiUrl(typeName: string, printerModel: string | n
       return 'https://wiki.bambulab.com/en/x1/troubleshooting/nozzle-clog';
 
     case 'Check Belt Tension':
-      if (isX1) return 'https://wiki.bambulab.com/en/x1/maintenance/belt-tension';
-      if (isP1) return 'https://wiki.bambulab.com/en/p1/maintenance/p1p-maintenance';
       if (isA1Mini) return 'https://wiki.bambulab.com/en/a1-mini/maintenance/belt_tension';
       if (isA1) return 'https://wiki.bambulab.com/en/a1/maintenance/belt_tension';
       if (isH2D) return 'https://wiki.bambulab.com/en/h2/maintenance/belt-tension';
       if (isH2C) return 'https://wiki.bambulab.com/en/h2c/maintenance/belt-tension';
       if (isH2S) return 'https://wiki.bambulab.com/en/h2s/maintenance/belt-tension';
+      if (isH3C) return 'https://wiki.bambulab.com/en/h3c/maintenance/belt_tension';
+      if (isP3C) return 'https://wiki.bambulab.com/en/p3c/maintenance/belt_tension';
       if (isSteelRod) return 'https://wiki.bambulab.com/en/p2s/maintenance/belt-tension';
+      // X1 and P1 share one page, "X1/P1 Series Belt tensioning procedure";
+      // P1 has none of its own, so it must not get a branch above (#3302).
       return 'https://wiki.bambulab.com/en/x1/maintenance/belt-tension';
 
     case 'Clean Carbon Rods':

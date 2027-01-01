@@ -15,8 +15,9 @@ id + status.
 
 import asyncio
 import logging
+import os
 
-from backend.app.models.virtual_printer import VirtualPrinter
+from backend.app.models.virtual_printer import VP_MODE_QUEUE, VirtualPrinter, normalize_vp_mode
 from backend.app.schemas.printer import DiagnosticCheck
 from backend.app.schemas.virtual_printer import VPDiagnosticResult
 
@@ -26,8 +27,44 @@ logger = logging.getLogger(__name__)
 PORT_FTPS = 990  # implicit FTPS — slicer file upload
 PORT_MQTT = 8883  # MQTT over TLS — control + status
 PORT_BIND = 3002  # bind/detect (TLS) — slicer discovery handshake
+PORT_BIND_PLAIN = 3000  # bind/detect (plain) — legacy / some slicer models
 
 _PORT_PROBE_TIMEOUT = 2.0
+
+# Linux capability number for CAP_NET_BIND_SERVICE (linux/capability.h).
+_CAP_NET_BIND_SERVICE = 10
+
+
+def can_bind_privileged_ports() -> bool | None:
+    """Whether this process is allowed to bind ports below 1024.
+
+    Returns ``None`` when that cannot be determined — no procfs to read and not
+    running as root, i.e. macOS or Windows, where this capability model does not
+    apply and the caller should skip the check rather than guess.
+
+    Reading the effective set covers both ways the permission is granted,
+    because both are visible at runtime: ``AmbientCapabilities`` in the systemd
+    unit (or ``cap_add: [NET_BIND_SERVICE]`` in Docker), and
+    ``setcap cap_net_bind_service=+ep`` on the interpreter binary.
+
+    Note this answers "does the process hold the capability", not "can port 990
+    be bound" — a host with ``net.ipv4.ip_unprivileged_port_start`` lowered can
+    bind it without holding anything. Callers must treat a False here as a
+    *possible* explanation for a port that failed to open, never as proof on its
+    own; the caller in this module only reports it when a probe actually failed.
+    """
+    geteuid = getattr(os, "geteuid", None)
+    if geteuid is not None and geteuid() == 0:
+        return True
+    try:
+        with open("/proc/self/status", encoding="utf-8") as fh:
+            for line in fh:
+                if line.startswith("CapEff:"):
+                    caps = int(line.split(":", 1)[1].strip(), 16)
+                    return bool((caps >> _CAP_NET_BIND_SERVICE) & 1)
+    except (OSError, ValueError):
+        return None
+    return None
 
 
 async def _check_port(ip: str, port: int, timeout: float = _PORT_PROBE_TIMEOUT) -> bool:
@@ -44,7 +81,7 @@ async def _check_port(ip: str, port: int, timeout: float = _PORT_PROBE_TIMEOUT) 
         return False
 
 
-async def run_vp_diagnostic(vp: VirtualPrinter, instance) -> VPDiagnosticResult:
+async def run_vp_diagnostic(vp: VirtualPrinter, instance, db=None) -> VPDiagnosticResult:
     """Run setup checks for a virtual printer.
 
     Args:
@@ -52,6 +89,11 @@ async def run_vp_diagnostic(vp: VirtualPrinter, instance) -> VPDiagnosticResult:
         instance: The running ``VirtualPrinterInstance`` from the manager, or
             ``None`` if the VP is not currently instantiated.
     """
+    from backend.app.services.virtual_printer.manager import VP_PROTOCOL_MOONRAKER, vp_protocol
+
+    if vp_protocol(vp) == VP_PROTOCOL_MOONRAKER:
+        return await _moonraker_diagnostic(vp, instance, db)
+
     checks: list[DiagnosticCheck] = []
     is_proxy = vp.mode == "proxy"
     running = bool(instance and instance.is_running)
@@ -107,6 +149,7 @@ async def run_vp_diagnostic(vp: VirtualPrinter, instance) -> VPDiagnosticResult:
     # bound (port already in use, permission denied) because start errors are
     # logged and swallowed. Probe the bind IP directly.
     bind_ip = vp.bind_ip
+    ftp_ok: bool | None = None
     if not running or not bind_ip:
         for cid, port in (("port_ftps", PORT_FTPS), ("port_mqtt", PORT_MQTT), ("port_bind", PORT_BIND)):
             checks.append(DiagnosticCheck(id=cid, status="skip", params={"port": port}))
@@ -134,14 +177,57 @@ async def run_vp_diagnostic(vp: VirtualPrinter, instance) -> VPDiagnosticResult:
         )
         checks.append(DiagnosticCheck(id="port_bind", status="skip", params={"port": PORT_BIND}))
     else:
-        ftp_ok, mqtt_ok, bind_ok = await asyncio.gather(
+        # The non-proxy bind server listens on BOTH 3000 (plain) and 3002
+        # (TLS) per bind_server.py BIND_PORTS — slicers pick either path.
+        # Probing only 3002 missed half-dead VPs where one listener failed
+        # to start and the other succeeded; report port_bind as pass only
+        # when both probes succeed.
+        ftp_ok, mqtt_ok, bind_tls_ok, bind_plain_ok = await asyncio.gather(
             _check_port(bind_ip, PORT_FTPS),
             _check_port(bind_ip, PORT_MQTT),
             _check_port(bind_ip, PORT_BIND),
+            _check_port(bind_ip, PORT_BIND_PLAIN),
         )
         checks.append(DiagnosticCheck(id="port_ftps", status="pass" if ftp_ok else "fail", params={"port": PORT_FTPS}))
         checks.append(DiagnosticCheck(id="port_mqtt", status="pass" if mqtt_ok else "fail", params={"port": PORT_MQTT}))
-        checks.append(DiagnosticCheck(id="port_bind", status="pass" if bind_ok else "fail", params={"port": PORT_BIND}))
+        checks.append(
+            DiagnosticCheck(
+                id="port_bind",
+                status="pass" if (bind_tls_ok and bind_plain_ok) else "fail",
+                params={"port": PORT_BIND, "port_plain": PORT_BIND_PLAIN},
+            )
+        )
+
+    # --- Privileged port binding ---
+    # 990 (FTPS) and 322 (RTSP) are below 1024, so a service running as a normal
+    # user cannot bind them without CAP_NET_BIND_SERVICE. When it is missing the
+    # sockets never open, and every symptom above is a downstream effect: the
+    # slicer simply never sees the printer. The EACCES is logged by TCPProxy but
+    # that is one line in the journal, and the port checks alone report the same
+    # "nothing is listening" as an ordinary port conflict — which is what sent
+    # the reporter in #2549 to Discord for several days over one missing line in
+    # a unit file.
+    #
+    # Reported only when a privileged port actually failed to answer. The
+    # capability can legitimately be absent on a host that fronts these ports
+    # some other way (an iptables REDIRECT is the documented alternative), and
+    # flagging a working setup would be noise.
+    if not running or ftp_ok is None:
+        checks.append(DiagnosticCheck(id="privileged_ports", status="skip"))
+    else:
+        has_cap = can_bind_privileged_ports()
+        if has_cap is None:
+            # No procfs to read and not obviously root — typically macOS or
+            # Windows, where this whole capability model does not apply.
+            checks.append(DiagnosticCheck(id="privileged_ports", status="skip"))
+        else:
+            checks.append(
+                DiagnosticCheck(
+                    id="privileged_ports",
+                    status="pass" if (has_cap or ftp_ok) else "fail",
+                    params={"port": PORT_FTPS},
+                )
+            )
 
     # --- TLS certificate ---
     # When running, the cert chain must exist on disk for the slicer's TLS
@@ -168,3 +254,88 @@ async def run_vp_diagnostic(vp: VirtualPrinter, instance) -> VPDiagnosticResult:
         overall=overall,
         checks=checks,
     )
+
+
+def _overall(checks: list[DiagnosticCheck]) -> str:
+    statuses = {c.status for c in checks}
+    if "fail" in statuses:
+        return "problems"
+    if "warn" in statuses:
+        return "warnings"
+    return "ok"
+
+
+async def _moonraker_diagnostic(vp: VirtualPrinter, instance, db=None) -> VPDiagnosticResult:
+    """Checks for a Moonraker/OctoPrint-compatible VP (#52).
+
+    It has no listeners of its own (uploads arrive on the Printbuddy port), so
+    none of the Bambu checks (bind interface, access code, ports, TLS
+    certificate) apply. Check ids carry an ``mr_`` prefix so the frontend
+    shows texts written for this kind of VP.
+    """
+    checks: list[DiagnosticCheck] = []
+
+    # --- Enabled: a disabled VP answers every slicer request with 409 ---
+    checks.append(DiagnosticCheck(id="mr_enabled", status="pass" if vp.enabled else "fail"))
+
+    # --- Upload endpoint registered with the VP manager ---
+    registered = bool(instance and getattr(instance, "is_http_host", False))
+    if not vp.enabled:
+        checks.append(DiagnosticCheck(id="mr_endpoint", status="skip"))
+    else:
+        checks.append(
+            DiagnosticCheck(
+                id="mr_endpoint",
+                status="pass" if registered else "fail",
+                params={"path": f"/api/v1/vp-host/{vp.id}"},
+            )
+        )
+
+    # --- API key the slicer authenticates with ---
+    checks.append(DiagnosticCheck(id="mr_api_key", status="pass" if vp.api_key else "fail"))
+
+    # --- Target printer: required for print-queue mode ---
+    checks.append(await _moonraker_target_check(vp, db))
+
+    # --- Upload folder writable ---
+    if not registered:
+        checks.append(DiagnosticCheck(id="mr_upload_dir", status="skip"))
+    else:
+        upload_dir = instance.upload_dir
+        writable = upload_dir.is_dir() and os.access(upload_dir, os.W_OK)
+        checks.append(DiagnosticCheck(id="mr_upload_dir", status="pass" if writable else "fail"))
+
+    return VPDiagnosticResult(vp_id=vp.id, vp_name=vp.name, mode=vp.mode, overall=_overall(checks), checks=checks)
+
+
+async def _moonraker_target_check(vp: VirtualPrinter, db) -> DiagnosticCheck:
+    if not vp.target_printer_id:
+        # Archive/review only store the file; the queue needs a printer to send to.
+        return DiagnosticCheck(
+            id="mr_target_printer", status="fail" if normalize_vp_mode(vp.mode) == VP_MODE_QUEUE else "skip"
+        )
+
+    name = ""
+    provider = ""
+    if db is not None:
+        from sqlalchemy import select
+
+        from backend.app.models.printer import Printer
+
+        result = await db.execute(select(Printer).where(Printer.id == vp.target_printer_id))
+        printer = result.scalar_one_or_none()
+        if printer is None:
+            return DiagnosticCheck(id="mr_target_printer", status="fail")
+        name = printer.name
+        provider = (printer.provider or "bambu").strip().lower()
+    params = {"name": name}
+    if provider == "bambu":
+        # Raw G-code can't go to a Bambu printer; the API refuses this, but an
+        # old row or a printer whose type changed could still point there.
+        return DiagnosticCheck(id="mr_target_printer", status="fail", params=params)
+
+    from backend.app.services.printer_manager import printer_manager
+
+    state = printer_manager.get_status(vp.target_printer_id)
+    online = bool(state and state.connected)
+    return DiagnosticCheck(id="mr_target_printer", status="pass" if online else "warn", params=params)

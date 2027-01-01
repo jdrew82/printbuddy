@@ -17,7 +17,7 @@ stream within 32 bytes and gives up with "not enough frames to estimate
 rate" (#1395 follow-up — Tschipel's reproduction).
 
 This module replaces those module constants with per-model
-:class:`CameraProfile` entries. Defaults match the historical pre-fix
+`CameraProfile` entries. Defaults match the historical pre-fix
 behaviour, so existing models (X1, H2, X2D, X1E) keep their fast-
 startup tuning unchanged. Quirky models override the relevant fields
 only — the P2S entry below is the first example.
@@ -53,10 +53,19 @@ class CameraProfile:
     # Max consecutive ffmpeg respawns when the printer drops the RTSP
     # session mid-stream. Some firmwares cut the stream after a few
     # seconds (originally noted on P2S), so we transparently respawn
-    # to keep the MJPEG client alive.
+    # to keep the MJPEG client alive. Consecutive means failed sessions
+    # in a row: a session that delivered frames resets the count. A stock
+    # X1C ends every session after about a minute, so a lifetime count
+    # stopped a live view for good after half an hour.
     rtsp_reconnect_max: int = 30
-    # Seconds between ffmpeg respawn attempts.
+    # Seconds before respawning after a session that delivered frames --
+    # the routine drop, reconnected fast enough that viewers don't notice.
     rtsp_reconnect_delay: float = 0.2
+    # Each further failed attempt in a row doubles the delay up to this cap,
+    # so a printer that is refusing sessions for a while (another client on
+    # its camera, a busy camera service) gets minutes rather than 30 dials in
+    # nine seconds before the stream is given up.
+    rtsp_reconnect_backoff_max: float = 5.0
 
     # --- Extra ffmpeg input args ---------------------------------------------
     # Hook for future per-model knobs (e.g. `-fflags` overrides) without
@@ -108,11 +117,11 @@ _MODEL_ALIASES: dict[str, str] = {
 
 
 def get_camera_profile(model: str | None) -> CameraProfile:
-    """Return the :class:`CameraProfile` for *model*, or the default.
+    """Return the `CameraProfile` for *model*, or the default.
 
     ``model`` can be either a display name (e.g. ``"P2S"``) or an
     internal SSDP code (e.g. ``"N7"``). Unknown models fall back to
-    :data:`DEFAULT_PROFILE` so the camera path is never blocked on a
+    `DEFAULT_PROFILE` so the camera path is never blocked on a
     missing entry.
     """
     if not model:

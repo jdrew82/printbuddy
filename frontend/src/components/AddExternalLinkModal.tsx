@@ -156,7 +156,6 @@ export function AddExternalLinkModal({ link, onClose }: AddExternalLinkModalProp
   return (
     <div
       className="fixed inset-0 bg-black/70 flex items-center justify-center z-50 p-4"
-      onClick={onClose}
     >
       <div
         className="bg-bambu-dark-secondary rounded-xl border border-bambu-dark-tertiary w-full max-w-md"
@@ -187,7 +186,7 @@ export function AddExternalLinkModal({ link, onClose }: AddExternalLinkModalProp
         {/* Form */}
         <form onSubmit={handleSubmit} className="p-6 space-y-4">
           {error && (
-            <div className="p-3 bg-red-500/20 border border-red-500/50 rounded-lg text-sm text-red-400">
+            <div className="p-3 bg-red-100 dark:bg-red-500/20 border border-red-300 dark:border-red-500/50 rounded-lg text-sm text-red-700 dark:text-red-400">
               {error}
             </div>
           )}
@@ -256,7 +255,7 @@ export function AddExternalLinkModal({ link, onClose }: AddExternalLinkModalProp
                     <button
                       type="button"
                       onClick={handleRemoveCustomIcon}
-                      className="p-1 text-red-400 hover:text-red-300 transition-colors"
+                      className="p-1 text-red-700 dark:text-red-400 hover:text-red-800 dark:hover:text-red-300 transition-colors"
                       title="Remove custom icon"
                     >
                       <Trash2 className="w-4 h-4" />

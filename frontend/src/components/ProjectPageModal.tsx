@@ -13,7 +13,7 @@ import {
   ChevronLeft,
   ChevronRight,
 } from 'lucide-react';
-import { api } from '../api/client';
+import { api, withMediaToken } from '../api/client';
 import { proxyCdnUrlsInHtml } from '../utils/makerworldCdn';
 import { Button } from './Button';
 import { RichTextEditor } from './RichTextEditor';
@@ -178,7 +178,7 @@ export function ProjectPageModal({ archiveId, archiveName, onClose }: ProjectPag
           )}
 
           {error && (
-            <div className="text-red-400 text-center py-12">
+            <div className="text-red-700 dark:text-red-400 text-center py-12">
               Failed to load project page data
             </div>
           )}
@@ -359,7 +359,7 @@ export function ProjectPageModal({ archiveId, archiveName, onClose }: ProjectPag
                         className="aspect-square rounded-lg overflow-hidden border border-bambu-dark-tertiary hover:border-bambu-green transition-colors"
                       >
                         <img
-                          src={api.getArchiveProjectImageUrl(archiveId, img.path)}
+                          src={withMediaToken(img.url)}
                           alt={img.name}
                           className="w-full h-full object-cover"
                         />
@@ -406,7 +406,7 @@ export function ProjectPageModal({ archiveId, archiveName, onClose }: ProjectPag
           </button>
 
           <img
-            src={api.getArchiveProjectImageUrl(archiveId, allImages[selectedImageIndex].path)}
+            src={withMediaToken(allImages[selectedImageIndex].url)}
             alt={allImages[selectedImageIndex].name}
             className="max-w-[90vw] max-h-[90vh] object-contain"
             onClick={(e) => e.stopPropagation()}

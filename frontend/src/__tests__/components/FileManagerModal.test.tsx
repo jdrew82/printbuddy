@@ -225,6 +225,64 @@ describe('FileManagerModal', () => {
       }
     });
 
+    it('selects the visible range between a click and a shift-click', async () => {
+      server.use(
+        http.get('/api/v1/printers/:id/files', () => HttpResponse.json({
+          files: [
+            ...mockFiles.filter(file => file.is_directory),
+            { name: 'alpha.gcode', path: '/alpha.gcode', size: 1, is_directory: false, mtime: null },
+            { name: 'bravo.gcode', path: '/bravo.gcode', size: 2, is_directory: false, mtime: null },
+            { name: 'charlie.gcode', path: '/charlie.gcode', size: 3, is_directory: false, mtime: null },
+            { name: 'delta.gcode', path: '/delta.gcode', size: 4, is_directory: false, mtime: null },
+          ],
+        })),
+      );
+
+      render(
+        <FileManagerModal
+          printerId={1}
+          printerName="X1 Carbon"
+          onClose={mockOnClose}
+        />
+      );
+
+      fireEvent.click(await screen.findByRole('button', { name: 'Select alpha.gcode' }));
+      fireEvent.click(screen.getByRole('button', { name: 'Select charlie.gcode' }), { shiftKey: true });
+
+      expect(await screen.findByText('3 selected')).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: 'Deselect alpha.gcode' })).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: 'Deselect bravo.gcode' })).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: 'Deselect charlie.gcode' })).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: 'Select delta.gcode' })).toBeInTheDocument();
+    });
+
+    it('always selects a shift-clicked range even when the target is already selected', async () => {
+      server.use(
+        http.get('/api/v1/printers/:id/files', () => HttpResponse.json({
+          files: [
+            { name: 'alpha.gcode', path: '/alpha.gcode', size: 1, is_directory: false, mtime: null },
+            { name: 'bravo.gcode', path: '/bravo.gcode', size: 2, is_directory: false, mtime: null },
+            { name: 'charlie.gcode', path: '/charlie.gcode', size: 3, is_directory: false, mtime: null },
+          ],
+        })),
+      );
+
+      render(
+        <FileManagerModal
+          printerId={1}
+          printerName="X1 Carbon"
+          onClose={mockOnClose}
+        />
+      );
+
+      fireEvent.click(await screen.findByRole('button', { name: 'Select alpha.gcode' }));
+      fireEvent.click(screen.getByRole('button', { name: 'Select charlie.gcode' }));
+      fireEvent.click(screen.getByRole('button', { name: 'Deselect alpha.gcode' }), { shiftKey: true });
+
+      expect(await screen.findByText('3 selected')).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: 'Deselect bravo.gcode' })).toBeInTheDocument();
+    });
+
     it('enables download button when files are selected', async () => {
       render(
         <FileManagerModal
@@ -255,6 +313,58 @@ describe('FileManagerModal', () => {
       await waitFor(() => {
         expect(screen.getByText('Select All')).toBeInTheDocument();
       });
+    });
+
+    it('starts a preparation job, uses a native download link, and reports partial results', async () => {
+      let preparation: {
+        paths: string[];
+        sizes: Record<string, number>;
+        filename: string;
+        as_zip: boolean;
+      } | null = null;
+      server.use(
+        http.post('/api/v1/printers/:id/files/download-job', async ({ request }) => {
+          preparation = await request.json() as typeof preparation;
+          return HttpResponse.json({
+            job_id: 'job-id',
+            state: 'ready',
+            token: 'download-token',
+            requested: 2,
+            successful: 1,
+            failed: 1,
+            message: null,
+          });
+        }),
+      );
+      const clickSpy = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => undefined);
+
+      render(
+        <FileManagerModal
+          printerId={1}
+          printerName="X1 Carbon"
+          onClose={mockOnClose}
+        />
+      );
+
+      await waitFor(() => expect(screen.getByText('Select All')).toBeInTheDocument());
+      fireEvent.click(screen.getByText('Select All'));
+      fireEvent.click(screen.getByRole('button', { name: /Download \(2\)/i }));
+
+      await waitFor(() => expect(clickSpy).toHaveBeenCalledOnce());
+      expect(preparation).toEqual({
+        paths: ['/benchy.3mf', '/print_job.gcode'],
+        sizes: {
+          '/benchy.3mf': 1048575,
+          '/print_job.gcode': 2048000,
+        },
+        filename: 'X1_Carbon-files.zip',
+        as_zip: true,
+      });
+      expect(document.querySelector('a')).toBeNull();
+      expect(await screen.findByText(
+        'ZIP download started with 1 of 2 files; the rest could not be retrieved',
+      )).toBeInTheDocument();
+      clickSpy.mockRestore();
     });
   });
 
@@ -372,6 +482,32 @@ describe('FileManagerModal', () => {
       expect(startedPath).toBeNull();
       fireEvent.click(screen.getByRole('button', { name: 'Start Print Anyway' }));
       await waitFor(() => expect(startedPath).toBe('/print_job.gcode'));
+    });
+
+    it('starts without confirmation when the spool is assigned via Spoolman', async () => {
+      let startedPath: string | null = null;
+      server.use(
+        http.get('/api/v1/settings/', () => HttpResponse.json({ warn_on_missing_spool_assignment: true })),
+        http.get('/api/v1/inventory/assignments', () => HttpResponse.json([])),
+        http.get('/api/v1/settings/spoolman', () => HttpResponse.json({ spoolman_enabled: 'true' })),
+        http.get('/api/v1/spoolman/inventory/slot-assignments/all', () =>
+          HttpResponse.json([
+            { printer_id: 1, printer_name: 'Prusa CORE One', ams_id: 0, tray_id: 1, spoolman_spool_id: 33, ams_label: null },
+          ]),
+        ),
+        http.post('/api/v1/printers/:id/files/start', ({ request }) => {
+          startedPath = new URL(request.url).searchParams.get('path');
+          return HttpResponse.json({ status: 'started', path: startedPath });
+        }),
+      );
+
+      render(<FileManagerModal printerId={1} printerName="Prusa CORE One" onClose={mockOnClose} />);
+      expect(await screen.findByText('print_job.gcode')).toBeInTheDocument();
+      fireEvent.click(screen.getAllByRole('button').filter(btn => btn.querySelector('svg')?.classList.contains('lucide-square'))[1]);
+      fireEvent.click(screen.getByRole('button', { name: /^Print$/i }));
+
+      await waitFor(() => expect(startedPath).toBe('/print_job.gcode'));
+      expect(screen.queryByRole('heading', { name: 'No spool assigned' })).not.toBeInTheDocument();
     });
 
     it('passes the selected PrusaLink storage when listing and starting a file', async () => {
@@ -560,6 +696,79 @@ describe('FileManagerModal', () => {
         expect(screen.queryByText('print_job.gcode')).not.toBeInTheDocument();
       });
     });
+
+    it('selects all files from the shared visible-file filter', async () => {
+      render(
+        <FileManagerModal
+          printerId={1}
+          printerName="X1 Carbon"
+          onClose={mockOnClose}
+        />
+      );
+
+      await waitFor(() => expect(screen.getByText('benchy.3mf')).toBeInTheDocument());
+      fireEvent.change(screen.getByPlaceholderText('Filter files...'), { target: { value: 'benchy' } });
+      fireEvent.click(screen.getByText('Select All'));
+
+      expect(screen.getByText('1 selected')).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: 'Download' })).toBeEnabled();
+    });
+
+    it('keeps the selection when a refresh cannot reach the printer', async () => {
+      render(
+        <FileManagerModal printerId={1} printerName="X1 Carbon" onClose={mockOnClose} />
+      );
+
+      fireEvent.click(await screen.findByRole('button', { name: 'Select benchy.3mf' }));
+      expect(screen.getByText('1 selected')).toBeInTheDocument();
+
+      // An unreachable printer answers with an empty list plus a warning. That
+      // is not the same statement as "those files are gone", and it must not
+      // throw away a selection the user made moments ago.
+      server.use(
+        http.get('/api/v1/printers/:id/files', () =>
+          HttpResponse.json({ files: [], warnings: ['printer_unavailable'] })
+        )
+      );
+      fireEvent.click(screen.getByRole('button', { name: 'Refresh' }));
+
+      expect(await screen.findByText(
+        'The printer file service is unavailable. Try again when the printer is reachable.',
+      )).toBeInTheDocument();
+      expect(screen.getByText('1 selected')).toBeInTheDocument();
+    });
+
+    it('says a slow listing is slow, and keeps the selection (TO-C13)', async () => {
+      render(
+        <FileManagerModal printerId={1} printerName="X1 Carbon" onClose={mockOnClose} />
+      );
+
+      fireEvent.click(await screen.findByRole('button', { name: 'Select benchy.3mf' }));
+      expect(screen.getByText('1 selected')).toBeInTheDocument();
+
+      server.use(
+        http.get('/api/v1/printers/:id/files', () =>
+          HttpResponse.json({ files: [], warnings: ['listing_timed_out'] })
+        )
+      );
+      fireEvent.click(screen.getByRole('button', { name: 'Refresh' }));
+
+      expect(await screen.findByText(/listing this folder is taking too long/)).toBeInTheDocument();
+      expect(screen.queryByText(/file service is unavailable/)).not.toBeInTheDocument();
+      expect(screen.getByText('1 selected')).toBeInTheDocument();
+    });
+
+    it('drops hidden selections when the filter changes', async () => {
+      render(
+        <FileManagerModal printerId={1} printerName="X1 Carbon" onClose={mockOnClose} />
+      );
+
+      fireEvent.click(await screen.findByRole('button', { name: 'Select benchy.3mf' }));
+      expect(screen.getByText('1 selected')).toBeInTheDocument();
+      fireEvent.change(screen.getByPlaceholderText('Filter files...'), { target: { value: 'gcode' } });
+
+      await waitFor(() => expect(screen.getByRole('button', { name: 'Download' })).toBeDisabled());
+    });
   });
 
   describe('sorting', () => {
@@ -612,7 +821,7 @@ describe('FileManagerModal', () => {
       }
     });
 
-    it('calls onClose when clicking outside the modal', () => {
+    it('does not close when clicking outside the modal (#108)', () => {
       render(
         <FileManagerModal
           printerId={1}
@@ -621,12 +830,11 @@ describe('FileManagerModal', () => {
         />
       );
 
-      // Click on the backdrop
+      // The dialog holds upload/rename/move input; a stray click must not discard it.
       const backdrop = document.querySelector('.fixed.inset-0');
-      if (backdrop) {
-        fireEvent.click(backdrop);
-        expect(mockOnClose).toHaveBeenCalled();
-      }
+      expect(backdrop).toBeTruthy();
+      fireEvent.click(backdrop!);
+      expect(mockOnClose).not.toHaveBeenCalled();
     });
 
     it('calls onClose when Escape key is pressed', () => {
@@ -660,8 +868,29 @@ describe('FileManagerModal', () => {
       );
 
       await waitFor(() => {
-        expect(screen.getByText('No files in this directory')).toBeInTheDocument();
+          expect(screen.getByText('No files on printer')).toBeInTheDocument();
       });
+    });
+
+    it('distinguishes an unreachable printer from an empty directory', async () => {
+      server.use(
+        http.get('/api/v1/printers/:id/files', () => {
+          return HttpResponse.json({ files: [], warnings: ['printer_unavailable'] });
+        })
+      );
+
+      render(
+        <FileManagerModal
+          printerId={1}
+          printerName="X1 Carbon"
+          onClose={mockOnClose}
+        />
+      );
+
+      expect(await screen.findByText(
+        'The printer file service is unavailable. Try again when the printer is reachable.',
+      )).toBeInTheDocument();
+      expect(screen.queryByText('No files on printer')).not.toBeInTheDocument();
     });
   });
 
@@ -686,6 +915,123 @@ describe('FileManagerModal', () => {
       // The loader should be present initially
       const loader = document.querySelector('.animate-spin');
       expect(loader).toBeInTheDocument();
+    });
+  });
+
+  describe('Bambu internal/external storage toggle', () => {
+    it('does not render a storage selector when storage omits storages', async () => {
+      render(
+        <FileManagerModal
+          printerId={1}
+          printerName="X1 Carbon"
+          printerProvider="bambu"
+          onClose={mockOnClose}
+        />
+      );
+
+      await waitFor(() => {
+        expect(screen.getByText('benchy.3mf')).toBeInTheDocument();
+      });
+
+      expect(screen.queryByRole('combobox', { name: /Storage/i })).not.toBeInTheDocument();
+    });
+
+    it('switches between External and read-only Internal storage on tunnel-capable Bambu printers', async () => {
+      const seenRequests: Array<{ path: string | null; storage: string | null }> = [];
+      server.use(
+        http.get('/api/v1/printers/:id/storage', () => {
+          return HttpResponse.json({
+            used_bytes: 1073741824,
+            free_bytes: null,
+            storages: [
+              { id: 'external', type: 'external', name: 'External (USB/SD)', path: '/', available: true, read_only: false, used_bytes: 1073741824, free_bytes: null },
+              { id: 'internal', type: 'internal', name: 'Internal (eMMC)', path: '/', available: true, read_only: true, used_bytes: null, free_bytes: null },
+            ],
+          });
+        }),
+        http.get('/api/v1/printers/:id/files', ({ request }) => {
+          const url = new URL(request.url);
+          const path = url.searchParams.get('path');
+          const storage = url.searchParams.get('storage');
+          seenRequests.push({ path, storage });
+          if (storage === 'internal') {
+            return HttpResponse.json({
+              path,
+              storage,
+              files: [
+                {
+                  name: 'cached_part.gcode.3mf',
+                  path: '/userdata/model/history/cached_part.gcode.3mf',
+                  size: 4096,
+                  is_directory: false,
+                  mtime: '2026-12-16T12:00:00+00:00',
+                },
+              ],
+            });
+          }
+          return HttpResponse.json({ path, storage, files: mockFiles });
+        })
+      );
+
+      render(
+        <FileManagerModal
+          printerId={2}
+          printerName="H3C"
+          printerProvider="bambu"
+          printerModel="H3C"
+          onClose={mockOnClose}
+        />
+      );
+
+      const storageSelect = await screen.findByRole('combobox', { name: /Storage/i });
+      expect(storageSelect).toHaveValue('external');
+      expect(await screen.findByText('benchy.3mf')).toBeInTheDocument();
+      expect(screen.getByText(/Used:/)).toBeInTheDocument();
+      // Initial external load stays on the default query without a duplicate FTPS request.
+      expect(seenRequests).toEqual([{ path: '/', storage: null }]);
+
+      fireEvent.change(storageSelect, { target: { value: 'internal' } });
+
+      expect(await screen.findByText('cached_part.gcode.3mf')).toBeInTheDocument();
+      expect(seenRequests).toContainEqual({ path: '/', storage: 'internal' });
+      expect(screen.getByRole('button', { name: 'All' })).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: 'History' })).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: 'Built-in' })).toBeInTheDocument();
+      expect(screen.queryByRole('button', { name: 'Timelapse' })).not.toBeInTheDocument();
+      expect(screen.getByText('Internal/')).toBeInTheDocument();
+      expect(screen.getByText('Read-only')).toBeInTheDocument();
+      expect(screen.queryByText(/Used:/)).not.toBeInTheDocument();
+
+      const uploadLabel = screen.getByLabelText('Upload printable file');
+      const uploadInput = uploadLabel.querySelector('input[type="file"]');
+      expect(uploadInput).toBeDisabled();
+
+      const checkbox = screen.getByRole('button', { name: /Select cached_part\.gcode\.3mf/i });
+      fireEvent.click(checkbox);
+
+      const printButton = screen.getByRole('button', { name: /^Print$/i });
+      const deleteButton = screen.getByRole('button', { name: /^Delete$/i });
+      const queueButton = screen.getByRole('button', { name: /Add to Queue/i });
+      const downloadButton = screen.getByRole('button', { name: /^Download$/i });
+      expect(printButton).toBeDisabled();
+      expect(printButton).toHaveAttribute('title', 'Direct print from internal storage is not supported yet; use Add to Queue instead');
+      expect(deleteButton).toBeDisabled();
+      expect(deleteButton).toHaveAttribute('title', 'Internal printer storage is read-only');
+      expect(uploadLabel).toHaveAttribute('title', 'Internal printer storage is read-only');
+      expect(queueButton).not.toBeDisabled();
+      expect(downloadButton).not.toBeDisabled();
+
+      fireEvent.click(screen.getByRole('button', { name: 'History' }));
+      await waitFor(() => {
+        expect(seenRequests).toContainEqual({ path: '/history', storage: 'internal' });
+      });
+      expect(screen.getByText('Internal/history')).toBeInTheDocument();
+
+      fireEvent.change(storageSelect, { target: { value: 'external' } });
+      expect(await screen.findByText('benchy.3mf')).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: 'Timelapse' })).toBeInTheDocument();
+      expect(screen.queryByText('Read-only')).not.toBeInTheDocument();
+      expect(uploadInput).not.toBeDisabled();
     });
   });
 });

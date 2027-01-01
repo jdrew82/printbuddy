@@ -9,6 +9,7 @@ import { Button } from './Button';
 import { useToast } from '../contexts/ToastContext';
 import { ConfirmModal } from './ConfirmModal';
 import { formatFileSize } from '../utils/file';
+import { assignableProjects } from '../utils/projectTree';
 
 function formatTimeAgo(dateStr: string): string {
   const date = new Date(dateStr);
@@ -27,7 +28,7 @@ function formatTimeAgo(dateStr: string): string {
 interface PendingUploadItemProps {
   upload: PendingUpload;
   projects: ProjectListItem[];
-  onArchive: (id: number, data?: { tags?: string; notes?: string; project_id?: number }) => void;
+  onArchive: (id: number, data?: { tags?: string; notes?: string; project_id?: number | null }) => void;
   onDiscard: (id: number) => void;
   isArchiving: boolean;
   isDiscarding: boolean;
@@ -81,7 +82,7 @@ function PendingUploadItem({
             <Button
               variant="primary"
               size="sm"
-              onClick={() => onArchive(upload.id, { tags, notes, project_id: projectId || undefined })}
+              onClick={() => onArchive(upload.id, { tags, notes, project_id: projectId ?? null })}
               disabled={isArchiving}
             >
               {isArchiving ? (
@@ -102,7 +103,7 @@ function PendingUploadItem({
               {isDiscarding ? (
                 <Loader2 className="w-4 h-4 animate-spin" />
               ) : (
-                <Trash2 className="w-4 h-4 text-red-400" />
+                <Trash2 className="w-4 h-4 text-red-600 dark:text-red-400" />
               )}
             </Button>
           </div>
@@ -183,16 +184,17 @@ export function PendingUploadsPanel() {
     refetchInterval: 10000, // Refresh every 10 seconds
   });
 
-  // Fetch projects for dropdown
+  // Fetch projects for dropdown. Nothing pending is filed anywhere yet, so
+  // there is no current project to hold on to -- archived ones just go (#2888).
   const { data: projects } = useQuery({
     queryKey: ['projects'],
     queryFn: () => api.getProjects(),
-    select: (rows) => [...rows].sort((a, b) => a.name.localeCompare(b.name)),
+    select: (rows) => assignableProjects([...rows].sort((a, b) => a.name.localeCompare(b.name))),
   });
 
   // Archive mutation
   const archiveMutation = useMutation({
-    mutationFn: ({ id, data }: { id: number; data?: { tags?: string; notes?: string; project_id?: number } }) =>
+    mutationFn: ({ id, data }: { id: number; data?: { tags?: string; notes?: string; project_id?: number | null } }) =>
       pendingUploadsApi.archive(id, data),
     onMutate: ({ id }) => {
       setArchivingIds((prev) => new Set(prev).add(id));

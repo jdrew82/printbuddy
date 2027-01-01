@@ -23,8 +23,106 @@ from pathlib import Path
 logger = logging.getLogger(__name__)
 
 
+# Runtime names :func:`detect_container_runtime` can return. These reach the
+# user in the connection diagnostic, so they are the names people know their
+# own setup by.
+RUNTIME_DOCKER = "Docker"
+RUNTIME_PODMAN = "Podman"
+RUNTIME_KUBERNETES = "Kubernetes"
+RUNTIME_CONTAINERD = "containerd"
+RUNTIME_LXC = "LXC"
+# Sentinel for "in a container we cannot name". The others are proper nouns
+# that interpolate into any language; this one is localized by the frontend
+# (diagnostic.check.network_mode.genericRuntime), so keep the two in step.
+RUNTIME_OTHER = "container"
+
+# Runtimes that put Printbuddy in an OCI container whose network mode is a
+# choice the user made and can change. LXC is deliberately absent: a Proxmox
+# or LXD system container is bridged onto the LAN like a small VM, so there is
+# no "recreate it with host networking" advice to give.
+OCI_RUNTIMES = frozenset({RUNTIME_DOCKER, RUNTIME_PODMAN, RUNTIME_KUBERNETES, RUNTIME_CONTAINERD, RUNTIME_OTHER})
+
+# systemd writes the engine's own name here. It is the only signal that tells
+# Podman apart from Docker without guessing, which is why it is consulted
+# first (see updates.py, which has used it for the same reason for longer).
+_SYSTEMD_CONTAINER = Path("/run/systemd/container")
+
+_SYSTEMD_RUNTIME_NAMES = {
+    "docker": RUNTIME_DOCKER,
+    "podman": RUNTIME_PODMAN,
+    "containerd": RUNTIME_CONTAINERD,
+    "lxc": RUNTIME_LXC,
+    "lxc-libvirt": RUNTIME_LXC,
+    "oci": RUNTIME_OTHER,
+}
+
+
+def _read_text(path: Path) -> str:
+    """Read a small /proc or /run marker file, empty string if unreadable."""
+    try:
+        return path.read_text()
+    except (OSError, ValueError):
+        # Unreadable, absent, or /proc entry that vanished mid-read.
+        return ""
+
+
+def detect_container_runtime() -> str | None:
+    """Name the container runtime Printbuddy is running under, or None.
+
+    ``is_running_in_docker`` below answers a narrower question and is
+    deliberately left alone — see the comment on it.
+
+    Detection is ordered most-specific first, because the generic markers
+    cannot tell two engines apart: Podman sets ``/run/.containerenv`` *and*
+    writes ``libpod`` into the cgroup path, while Docker sets ``/.dockerenv``
+    and writes ``docker``. A container started by neither still gets a name
+    (``container``) rather than None, because "we are in something" is a
+    useful answer even when the engine is not.
+    """
+    systemd_name = _read_text(_SYSTEMD_CONTAINER).strip().lower()
+    if systemd_name:
+        return _SYSTEMD_RUNTIME_NAMES.get(systemd_name, RUNTIME_OTHER)
+
+    # Podman writes /run/.containerenv into every container it starts. Older
+    # versions put it at the root, so both are checked.
+    if Path("/run/.containerenv").exists() or Path("/.containerenv").exists():
+        return RUNTIME_PODMAN
+    if Path("/.dockerenv").exists():
+        return RUNTIME_DOCKER
+
+    cgroup = _read_text(Path("/proc/1/cgroup"))
+    if "libpod" in cgroup:
+        return RUNTIME_PODMAN
+    if "kubepods" in cgroup:
+        return RUNTIME_KUBERNETES
+    if "docker" in cgroup:
+        return RUNTIME_DOCKER
+    if "containerd" in cgroup:
+        return RUNTIME_CONTAINERD
+    if "/lxc" in cgroup:
+        return RUNTIME_LXC
+
+    env_name = (os.environ.get("CONTAINER") or "").strip().lower()
+    if env_name:
+        return _SYSTEMD_RUNTIME_NAMES.get(env_name, RUNTIME_OTHER)
+    if os.environ.get("DOCKER_CONTAINER"):
+        return RUNTIME_DOCKER
+
+    return None
+
+
 def is_running_in_docker() -> bool:
-    """Detect if we're running inside a Docker container."""
+    """Detect if we're running inside a Docker container.
+
+    Kept Docker-specific on purpose, and NOT rewritten on top of
+    :func:`detect_container_runtime`. Three callers key real behaviour off
+    this: ``/api/discovery/info`` feeds it to the Add-Printer flow, where
+    ``isDocker`` switches discovery from SSDP to subnet scanning, and the
+    backup-path probe and support bundle both read it. Answering True for a
+    host-networked Podman container would take SSDP away from users for whom
+    it works (#3092). Widening it is a separate decision from naming the
+    runtime, so it is made separately.
+    """
     # Check for .dockerenv file
     if Path("/.dockerenv").exists():
         return True
@@ -732,17 +830,12 @@ def _looks_like_moonraker_info(payload: object) -> bool:
     return any(key in data for key in ("klippy_state", "moonraker_version", "klippy_connected"))
 
 
-def parse_moonraker_scan_ports(raw: str | list[int] | None = None) -> list[int]:
-    """Parse Moonraker probe ports from request/env (default ``7125,80``).
-
-    Port 80 is included for Cosmos / Fluidd reverse-proxies that expose the
-    Moonraker API on the UI port. Hits still require Moonraker-shaped JSON, so
-    unrelated :80 services (e.g. copyparty auth walls) are not matched.
-    """
+def _parse_scan_ports(raw: str | list[int] | None, env_var: str, default: list[int]) -> list[int]:
+    """Parse HTTP probe ports from a request value or ``env_var``."""
     if isinstance(raw, list):
         ports = [int(p) for p in raw if isinstance(p, int) or str(p).strip().isdigit()]
     else:
-        value = raw if raw is not None else os.environ.get("DISCOVERY_MOONRAKER_PORTS", "7125,80")
+        value = raw if raw is not None else os.environ.get(env_var, ",".join(str(p) for p in default))
         ports = []
         for part in str(value).split(","):
             part = part.strip()
@@ -751,12 +844,12 @@ def parse_moonraker_scan_ports(raw: str | list[int] | None = None) -> list[int]:
             try:
                 port = int(part)
             except ValueError:
-                logger.warning("Ignoring invalid DISCOVERY_MOONRAKER_PORTS entry: %s", part)
+                logger.warning("Ignoring invalid %s entry: %s", env_var, part)
                 continue
             if 1 <= port <= 65535:
                 ports.append(port)
             else:
-                logger.warning("Ignoring out-of-range Moonraker scan port: %s", port)
+                logger.warning("Ignoring out-of-range %s port: %s", env_var, port)
 
     # Preserve order, drop duplicates
     seen: set[int] = set()
@@ -765,7 +858,25 @@ def parse_moonraker_scan_ports(raw: str | list[int] | None = None) -> list[int]:
         if port not in seen:
             seen.add(port)
             ordered.append(port)
-    return ordered or [7125, 80]
+    return ordered or list(default)
+
+
+def parse_moonraker_scan_ports(raw: str | list[int] | None = None) -> list[int]:
+    """Parse Moonraker probe ports from request/env (default ``7125,80``).
+
+    Port 80 is included for Cosmos / Fluidd reverse-proxies that expose the
+    Moonraker API on the UI port. Hits still require Moonraker-shaped JSON, so
+    unrelated :80 services (e.g. copyparty auth walls) are not matched.
+    """
+    return _parse_scan_ports(raw, "DISCOVERY_MOONRAKER_PORTS", [7125, 80])
+
+
+def parse_octoprint_scan_ports(raw: str | list[int] | None = None) -> list[int]:
+    """Parse OctoPrint probe ports from request/env (default ``5000,80``).
+
+    5000 is OctoPrint's own port; OctoPi images put it behind haproxy on 80.
+    """
+    return _parse_scan_ports(raw, "DISCOVERY_OCTOPRINT_PORTS", [5000, 80])
 
 
 def _moonraker_base_url_for_port(ip: str, port: int) -> str:
@@ -782,6 +893,12 @@ class MoonrakerSubnetScanner:
     with Moonraker/Klipper-shaped JSON count as hits — bare 401/403 auth walls
     on unrelated LAN services are ignored.
     """
+
+    LABEL = "Moonraker"
+
+    @staticmethod
+    def _parse_ports(ports: list[int] | None) -> list[int]:
+        return parse_moonraker_scan_ports(ports)
 
     def __init__(self):
         self._discovered: dict[str, DiscoveredMoonraker] = {}
@@ -824,7 +941,7 @@ class MoonrakerSubnetScanner:
         self._running = True
         self._discovered.clear()
         self._scanned = 0
-        probe_ports = parse_moonraker_scan_ports(ports)
+        probe_ports = self._parse_ports(ports)
 
         try:
             network = ipaddress.ip_network(subnet, strict=False)
@@ -837,7 +954,8 @@ class MoonrakerSubnetScanner:
                 hosts = hosts[:1024]
 
             logger.info(
-                "Starting Moonraker subnet scan of %s (%s hosts, ports=%s)",
+                "Starting %s subnet scan of %s (%s hosts, ports=%s)",
+                self.LABEL,
                 subnet,
                 self._total,
                 probe_ports,
@@ -846,7 +964,7 @@ class MoonrakerSubnetScanner:
             batch_size = 50
             for i in range(0, len(hosts), batch_size):
                 if not self._running:
-                    logger.info("Moonraker scan stopped by user")
+                    logger.info("%s scan stopped by user", self.LABEL)
                     break
 
                 batch = hosts[i : i + batch_size]
@@ -854,7 +972,7 @@ class MoonrakerSubnetScanner:
                 await asyncio.gather(*tasks, return_exceptions=True)
                 self._scanned = min(i + batch_size, len(hosts))
 
-            logger.info("Moonraker scan complete. Found %s instances.", len(self._discovered))
+            logger.info("%s scan complete. Found %s instances.", self.LABEL, len(self._discovered))
             return self.discovered_printers
 
         except ValueError as e:
@@ -946,8 +1064,73 @@ class MoonrakerSubnetScanner:
         self._running = False
 
 
+def _octoprint_serial_for_ip(ip: str) -> str:
+    from backend.app.schemas.printer import _synthetic_octoprint_serial
+
+    return _synthetic_octoprint_serial(ip)
+
+
+_OCTOPRINT_FRIENDLY_NAME = re.compile(r"<friendlyName>([^<]+)</friendlyName>")
+
+
+class OctoPrintSubnetScanner(MoonrakerSubnetScanner):
+    """Scanner for discovering OctoPrint instances without an API key.
+
+    The bundled Discovery plugin serves ``/plugin/discovery/discovery.xml``
+    without authentication; its manufacturer is "The OctoPrint Project". When
+    that plugin is disabled the login page title still identifies OctoPrint.
+    """
+
+    LABEL = "OctoPrint"
+
+    @staticmethod
+    def _parse_ports(ports: list[int] | None) -> list[int]:
+        return parse_octoprint_scan_ports(ports)
+
+    async def _do_probe(self, ip: str, timeout: float, ports: list[int]):
+        import httpx
+
+        client_timeout = httpx.Timeout(max(timeout * 2, 2.0), connect=timeout)
+
+        async with httpx.AsyncClient(timeout=client_timeout, follow_redirects=False) as client:
+            for port in ports:
+                base_url = _moonraker_base_url_for_port(ip, port)
+                name: str | None = None
+                try:
+                    response = await client.get(f"{base_url}/plugin/discovery/discovery.xml")
+                    if response.status_code == 200 and "The OctoPrint Project" in response.text:
+                        match = _OCTOPRINT_FRIENDLY_NAME.search(response.text)
+                        name = match.group(1).strip() if match else ""
+                    else:
+                        response = await client.get(f"{base_url}/login")
+                        if response.status_code == 200 and "<title>OctoPrint" in response.text:
+                            name = ""
+                except Exception:
+                    continue
+                if name is None:
+                    continue
+
+                self._record_octoprint_hit(ip, base_url, name)
+                return
+
+    def _record_octoprint_hit(self, ip: str, base_url: str, name: str):
+        if ip in self._discovered:
+            return
+        self._discovered[ip] = DiscoveredMoonraker(
+            serial=_octoprint_serial_for_ip(ip),
+            name=name or f"OctoPrint ({ip})",
+            ip_address=ip,
+            api_url=base_url,
+            # OctoPrint always needs an API key, which discovery cannot provide.
+            needs_auth=True,
+            discovered_at=datetime.now(timezone.utc).isoformat(),
+        )
+        logger.info("Discovered OctoPrint at %s (%s)", ip, base_url)
+
+
 # Global instances
 discovery_service = PrinterDiscoveryService()
 subnet_scanner = SubnetScanner()
 tasmota_scanner = TasmotaScanner()
 moonraker_subnet_scanner = MoonrakerSubnetScanner()
+octoprint_subnet_scanner = OctoPrintSubnetScanner()

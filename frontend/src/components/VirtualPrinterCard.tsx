@@ -3,7 +3,7 @@ import { useTranslation } from 'react-i18next';
 import { useMutation, useQueryClient, useQuery } from '@tanstack/react-query';
 import {
   Loader2, Check, AlertTriangle, Eye, EyeOff, Info,
-  ChevronDown, ChevronRight, ArrowRightLeft, Trash2, ShieldCheck, Copy, Stethoscope,
+  ChevronDown, ChevronRight, ArrowRightLeft, Trash2, ShieldCheck, Copy, Stethoscope, RefreshCw, Plug,
 } from 'lucide-react';
 import { api, multiVirtualPrinterApi } from '../api/client';
 import type { VirtualPrinterConfig } from '../api/client';
@@ -14,14 +14,25 @@ import { VirtualPrinterDiagnosticModal } from './VirtualPrinterDiagnosticModal';
 import { useToast } from '../contexts/ToastContext';
 import { copyTextToClipboard } from '../utils/clipboard';
 
-type LocalMode = 'immediate' | 'review' | 'print_queue' | 'proxy';
+type LocalMode = 'archive' | 'review' | 'queue' | 'proxy';
 
 const MODE_LABELS: Record<string, string> = {
-  immediate: 'archive',
+  archive: 'archive',
   review: 'review',
-  print_queue: 'queue',
+  queue: 'queue',
   proxy: 'proxy',
 };
+
+// Legacy wire values (`immediate` → `archive`, `print_queue` → `queue`) shipped
+// before the UI labels were aligned with the wire format. Backend migration
+// flips existing rows but the function tolerates either form so a stale fetch
+// doesn't show an unselected mode (#1429 follow-up).
+function normalizeMode(value: string | undefined): LocalMode {
+  if (value === 'immediate') return 'archive';
+  if (value === 'print_queue' || value === 'queue') return 'queue';
+  if (value === 'archive' || value === 'review' || value === 'proxy') return value;
+  return 'archive';
+}
 
 interface VirtualPrinterCardProps {
   printer: VirtualPrinterConfig;
@@ -37,21 +48,29 @@ export function VirtualPrinterCard({ printer, models }: VirtualPrinterCardProps)
   const [localEnabled, setLocalEnabled] = useState(printer.enabled);
   const [localName, setLocalName] = useState(printer.name);
   const [localAccessCode, setLocalAccessCode] = useState('');
-  const [localMode, setLocalMode] = useState<LocalMode>(
-    (printer.mode === 'queue' ? 'review' : printer.mode) as LocalMode
-  );
+  const [localMode, setLocalMode] = useState<LocalMode>(normalizeMode(printer.mode));
   const [localTargetPrinterId, setLocalTargetPrinterId] = useState<number | null>(printer.target_printer_id);
   const [localBindIp, setLocalBindIp] = useState(printer.bind_ip || '');
   const [localRemoteInterfaceIp, setLocalRemoteInterfaceIp] = useState(printer.remote_interface_ip || '');
   const [localModel, setLocalModel] = useState(printer.model || '');
   const [localAutoDispatch, setLocalAutoDispatch] = useState(printer.auto_dispatch ?? true);
   const [localQueueForceColorMatch, setLocalQueueForceColorMatch] = useState(printer.queue_force_color_match ?? false);
+  const [localDefaultProjectId, setLocalDefaultProjectId] = useState<number | null>(printer.default_project_id ?? null);
+  const [localSaveAmsMapping, setLocalSaveAmsMapping] = useState(printer.save_ams_mapping ?? false);
+  const [localGcodeInjection, setLocalGcodeInjection] = useState(printer.gcode_injection ?? false);
   const [localTailscaleDisabled, setLocalTailscaleDisabled] = useState(printer.tailscale_disabled ?? true);
   const [showAccessCode, setShowAccessCode] = useState(false);
   const [pendingAction, setPendingAction] = useState<string | null>(null);
   const [showDeleteConfirm, setShowDeleteConfirm] = useState(false);
   const [showDiagnostic, setShowDiagnostic] = useState(false);
   const [fqdnCopied, setFqdnCopied] = useState(false);
+  const [showApiKey, setShowApiKey] = useState(false);
+  const [showRegenerateConfirm, setShowRegenerateConfirm] = useState(false);
+
+  // Moonraker/OctoPrint-compatible VP (#52): an HTTP upload endpoint on the
+  // Printbuddy port instead of an emulated Bambu printer on its own IP.
+  const isMoonraker = printer.protocol === 'moonraker';
+  const hostUrl = isMoonraker && printer.host_path ? `${window.location.origin}${printer.host_path}` : '';
 
   // Host-level Tailscale identity (same for every VP) — shown inline on the card when
   // the user has marked this VP as "exposed over Tailscale". Cert handling does NOT
@@ -64,6 +83,12 @@ export function VirtualPrinterCard({ printer, models }: VirtualPrinterCardProps)
   });
   const tailscaleFqdn = tailscaleStatus?.available ? tailscaleStatus.fqdn : '';
   const tailscaleIp = tailscaleStatus?.available ? tailscaleStatus.tailscale_ips?.[0] ?? '' : '';
+
+  const handleCopy = async (value: string) => {
+    if (!value) return;
+    const ok = await copyTextToClipboard(value);
+    showToast(ok ? t('printers.copied') : t('virtualPrinter.toast.copyFailed'), ok ? 'success' : 'error');
+  };
 
   const handleCopyFqdn = async (e: React.MouseEvent) => {
     e.stopPropagation();
@@ -83,7 +108,7 @@ export function VirtualPrinterCard({ printer, models }: VirtualPrinterCardProps)
   useEffect(() => {
     if (!pendingAction) {
       setLocalEnabled(printer.enabled);
-      setLocalMode((printer.mode === 'queue' ? 'review' : printer.mode) as LocalMode);
+      setLocalMode(normalizeMode(printer.mode));
       setLocalName(printer.name);
       setLocalTargetPrinterId(printer.target_printer_id);
       setLocalBindIp(printer.bind_ip || '');
@@ -91,6 +116,9 @@ export function VirtualPrinterCard({ printer, models }: VirtualPrinterCardProps)
       setLocalModel(printer.model || '');
       setLocalAutoDispatch(printer.auto_dispatch ?? true);
       setLocalQueueForceColorMatch(printer.queue_force_color_match ?? false);
+      setLocalDefaultProjectId(printer.default_project_id ?? null);
+      setLocalSaveAmsMapping(printer.save_ams_mapping ?? false);
+      setLocalGcodeInjection(printer.gcode_injection ?? false);
       setLocalTailscaleDisabled(printer.tailscale_disabled ?? true);
     }
   }, [printer, pendingAction]);
@@ -99,6 +127,12 @@ export function VirtualPrinterCard({ printer, models }: VirtualPrinterCardProps)
   const { data: printers } = useQuery({
     queryKey: ['printers'],
     queryFn: api.getPrinters,
+  });
+
+  // Projects for the default-project dropdown
+  const { data: projects } = useQuery({
+    queryKey: ['projects'],
+    queryFn: () => api.getProjects(),
   });
 
   // Fetch network interfaces
@@ -118,11 +152,31 @@ export function VirtualPrinterCard({ printer, models }: VirtualPrinterCardProps)
     onError: (error: Error) => {
       showToast(error.message || t('virtualPrinter.toast.failedToUpdate'), 'error');
       setLocalEnabled(printer.enabled);
-      setLocalMode((printer.mode === 'queue' ? 'review' : printer.mode) as LocalMode);
+      setLocalMode(normalizeMode(printer.mode));
       setLocalTargetPrinterId(printer.target_printer_id);
       setLocalBindIp(printer.bind_ip || '');
       setLocalTailscaleDisabled(printer.tailscale_disabled ?? true);
+      setLocalDefaultProjectId(printer.default_project_id ?? null);
+      // Queue-mode behaviour toggles. Without these the switch stays visually
+      // flipped after a failed save, so the card claims a setting the server
+      // never accepted.
+      setLocalQueueForceColorMatch(printer.queue_force_color_match ?? false);
+      setLocalSaveAmsMapping(printer.save_ams_mapping ?? false);
+      setLocalGcodeInjection(printer.gcode_injection ?? false);
       setPendingAction(null);
+    },
+  });
+
+  const regenerateKeyMutation = useMutation({
+    mutationFn: () => multiVirtualPrinterApi.regenerateApiKey(printer.id),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ['virtual-printers'] });
+      showToast(t('virtualPrinter.slicerConnection.keyRegenerated'));
+      setShowRegenerateConfirm(false);
+    },
+    onError: (error: Error) => {
+      showToast(error.message || t('virtualPrinter.toast.failedToUpdate'), 'error');
+      setShowRegenerateConfirm(false);
     },
   });
 
@@ -142,7 +196,12 @@ export function VirtualPrinterCard({ printer, models }: VirtualPrinterCardProps)
   const handleToggleEnabled = (e: React.MouseEvent) => {
     e.stopPropagation();
     const newEnabled = !localEnabled;
-    if (newEnabled) {
+    if (newEnabled && isMoonraker) {
+      if (localMode === 'queue' && !localTargetPrinterId) {
+        showToast(t('virtualPrinter.toast.targetPrinterRequired'), 'error');
+        return;
+      }
+    } else if (newEnabled) {
       if (!localBindIp) {
         showToast(t('virtualPrinter.toast.bindIpRequired'), 'error');
         return;
@@ -197,9 +256,23 @@ export function VirtualPrinterCard({ printer, models }: VirtualPrinterCardProps)
   };
 
   const handleTargetPrinterChange = (printerId: number) => {
+    // The new target's access code becomes this VP's access code on the
+    // backend write. If the slicer was already bound with the old code,
+    // it has to rebind; flag this so the user doesn't sit there confused.
+    const previousCode = targetPrinter?.access_code;
+    const nextCode = printers?.find(p => p.id === printerId)?.access_code;
     setLocalTargetPrinterId(printerId);
     setPendingAction('targetPrinter');
-    updateMutation.mutate({ target_printer_id: printerId });
+    updateMutation.mutate(
+      { target_printer_id: printerId },
+      {
+        onSuccess: () => {
+          if (previousCode && nextCode && previousCode !== nextCode) {
+            showToast(t('virtualPrinter.toast.targetCodeChangedRebind'), 'info');
+          }
+        },
+      },
+    );
   };
 
   const handleRemoteInterfaceChange = (ip: string) => {
@@ -210,11 +283,33 @@ export function VirtualPrinterCard({ printer, models }: VirtualPrinterCardProps)
 
   const isRunning = printer.status?.running || false;
   const modeLabel = t(`virtualPrinter.mode.${MODE_LABELS[localMode] || 'archive'}`);
-  const targetPrinterName = printers?.find(p => p.id === localTargetPrinterId)?.name;
+  const targetPrinter = printers?.find(p => p.id === localTargetPrinterId);
+  const targetPrinterName = targetPrinter?.name;
+  // The bridge in non-proxy modes (and the transparent relay in proxy mode)
+  // forwards the slicer's auth bytes to the real printer, so the VP's access
+  // code is always the target's. When a target is set, the card surfaces the
+  // target's code read-only — the user types it into the slicer, but can't
+  // diverge it from the printer.
+  const inheritsAccessCodeFromTarget = !!localTargetPrinterId;
+  const inheritedAccessCode = inheritsAccessCodeFromTarget ? (targetPrinter?.access_code ?? '') : '';
+  // Moonraker-compatible VPs hand raw G-code to non-Bambu printers only.
+  const targetPrinterOptions = isMoonraker
+    ? printers?.filter((p) => (p.provider ?? 'bambu') !== 'bambu')
+    : printers;
+  const modeOptions: readonly LocalMode[] = isMoonraker
+    ? (['archive', 'review', 'queue'] as const)
+    : (['archive', 'review', 'queue', 'proxy'] as const);
 
   return (
     <>
-      <Card>
+      {/*
+        Clip at the border as a backstop, so a value longer than anything
+        anticipated above lands inside the card instead of on the page
+        background (#2808). Scoped here rather than added to `Card` itself:
+        half the cards in the app render dropdowns and menus that deliberately
+        paint outside their bounds, and this one has none.
+      */}
+      <Card className="overflow-hidden">
         {/* Collapsed header - always visible, clickable to expand */}
         <div
           className="px-4 py-3 flex items-center gap-3 cursor-pointer select-none"
@@ -227,23 +322,47 @@ export function VirtualPrinterCard({ printer, models }: VirtualPrinterCardProps)
             }
           </button>
           <span className={`w-2 h-2 rounded-full flex-shrink-0 ${isRunning ? 'bg-green-400 animate-pulse' : 'bg-gray-500'}`} />
-          <span className="text-white font-medium truncate">{printer.name}</span>
-          <span className="text-xs text-bambu-gray flex-shrink-0">{modeLabel}</span>
-          {printer.model_name && (
-            <span className="text-xs text-bambu-gray flex-shrink-0">{printer.model_name}</span>
-          )}
-          {targetPrinterName && (
-            <span className="text-xs text-bambu-gray flex-shrink-0 truncate">
-              {localMode === 'proxy' && <ArrowRightLeft className="w-3 h-3 inline mr-1" />}
-              {targetPrinterName}
-            </span>
-          )}
-          {localBindIp && (
-            <span className="text-[10px] text-bambu-gray flex-shrink-0 font-mono">{localBindIp}</span>
-          )}
-          {localRemoteInterfaceIp && (
-            <span className="text-[10px] text-bambu-gray flex-shrink-0 font-mono">{localRemoteInterfaceIp}</span>
-          )}
+          {/*
+            Metadata wraps rather than overflowing (#2808). Every item in this
+            row used to be flex-shrink-0, so nothing could give and the row was
+            as wide as its contents -- which the Card doesn't clip, so the last
+            IP and the toggle were painted outside the card's border. The name's
+            `truncate` didn't save it either: a flex item defaults to
+            min-width:auto, so it couldn't shrink below its text and the
+            ellipsis never engaged (`flex-shrink-0 truncate` on the target name
+            was self-cancelling for the same reason).
+
+            It needs three things at once to overflow, which is why it took a
+            two-VLAN setup to surface: bind_ip and remote_interface_ip are both
+            set only when Printbuddy and the printer are on different subnets, a
+            printer adopted without a name is called "Printer at <ip>" (25
+            characters of unbreakable text), and the cards sit in a 3-column
+            grid. Wrapping keeps every value readable -- these are the addresses
+            an operator came to this page to check, so truncating them away
+            would trade one bug for a quieter one.
+          */}
+          <div className="flex-1 min-w-0 flex flex-wrap items-center gap-x-3 gap-y-1">
+            <span className="text-white font-medium truncate max-w-full">{printer.name}</span>
+            <span className="text-xs text-bambu-gray flex-shrink-0">{modeLabel}</span>
+            {isMoonraker && (
+              <span className="text-xs text-bambu-gray truncate min-w-0" title="Moonraker/OctoPrint">Moonraker</span>
+            )}
+            {!isMoonraker && printer.model_name && (
+              <span className="text-xs text-bambu-gray flex-shrink-0">{printer.model_name}</span>
+            )}
+            {targetPrinterName && (
+              <span className="text-xs text-bambu-gray truncate max-w-full">
+                {localMode === 'proxy' && <ArrowRightLeft className="w-3 h-3 inline mr-1" />}
+                {targetPrinterName}
+              </span>
+            )}
+            {localBindIp && (
+              <span className="text-[10px] text-bambu-gray flex-shrink-0 font-mono">{localBindIp}</span>
+            )}
+            {localRemoteInterfaceIp && (
+              <span className="text-[10px] text-bambu-gray flex-shrink-0 font-mono">{localRemoteInterfaceIp}</span>
+            )}
+          </div>
           <div className="ml-auto flex items-center gap-2 flex-shrink-0" onClick={(e) => e.stopPropagation()}>
             <button
               onClick={handleToggleEnabled}
@@ -285,7 +404,7 @@ export function VirtualPrinterCard({ printer, models }: VirtualPrinterCardProps)
               </button>
               <button
                 onClick={() => setShowDeleteConfirm(true)}
-                className="p-1.5 text-bambu-gray hover:text-red-400 transition-colors flex-shrink-0"
+                className="p-1.5 text-bambu-gray hover:text-red-600 dark:hover:text-red-400 transition-colors flex-shrink-0"
                 title={t('common.delete')}
               >
                 <Trash2 className="w-4 h-4" />
@@ -296,7 +415,7 @@ export function VirtualPrinterCard({ printer, models }: VirtualPrinterCardProps)
                 Shown only when this VP is marked Tailscale-exposed AND the daemon is up. */}
             <div className="flex items-center gap-2 -mt-2">
               {tailscaleFqdn && (
-                <span className="flex items-center gap-1 text-green-400/70 min-w-0">
+                <span className="flex items-center gap-1 text-green-700/80 dark:text-green-400/70 min-w-0">
                   <ShieldCheck className="w-3.5 h-3.5 flex-shrink-0" />
                   <span className="font-mono text-xs truncate">
                     {tailscaleIp ? `${tailscaleIp} (${tailscaleFqdn})` : tailscaleFqdn}
@@ -314,14 +433,83 @@ export function VirtualPrinterCard({ printer, models }: VirtualPrinterCardProps)
                   </button>
                 </span>
               )}
-              <span className="text-xs text-bambu-gray font-mono ml-auto flex-shrink-0">{printer.serial}</span>
+              {!isMoonraker && (
+                <span className="text-xs text-bambu-gray font-mono ml-auto flex-shrink-0">{printer.serial}</span>
+              )}
             </div>
+
+            {/* Slicer connection - Moonraker/OctoPrint-compatible VPs (#52) */}
+            {isMoonraker && (
+              <div className="space-y-2">
+                <div className="flex items-center gap-2 text-white text-sm font-medium">
+                  <Plug className="w-4 h-4" />
+                  {t('virtualPrinter.slicerConnection.title')}
+                </div>
+                <div>
+                  <div className="text-xs text-bambu-gray mb-1">{t('virtualPrinter.slicerConnection.hostUrl')}</div>
+                  <div className="flex gap-2">
+                    <input
+                      readOnly
+                      value={hostUrl}
+                      onFocus={(e) => e.target.select()}
+                      className="flex-1 min-w-0 bg-bambu-dark-secondary border border-bambu-dark-tertiary rounded-md px-3 py-1.5 text-white text-sm font-mono"
+                    />
+                    <button
+                      onClick={() => handleCopy(hostUrl)}
+                      className="p-1.5 text-bambu-gray hover:text-white transition-colors flex-shrink-0"
+                      title={t('printers.copyToClipboard')}
+                    >
+                      <Copy className="w-4 h-4" />
+                    </button>
+                  </div>
+                </div>
+                <div>
+                  <div className="text-xs text-bambu-gray mb-1">{t('virtualPrinter.slicerConnection.apiKey')}</div>
+                  <div className="flex gap-2">
+                    <div className="relative flex-1 min-w-0">
+                      <input
+                        readOnly
+                        type={showApiKey ? 'text' : 'password'}
+                        value={printer.api_key ?? ''}
+                        onFocus={(e) => e.target.select()}
+                        className="w-full bg-bambu-dark-secondary border border-bambu-dark-tertiary rounded-md px-3 py-1.5 text-white text-sm font-mono pr-10"
+                      />
+                      <button
+                        onClick={() => setShowApiKey(!showApiKey)}
+                        className="absolute right-2 top-1/2 -translate-y-1/2 text-bambu-gray hover:text-white"
+                      >
+                        {showApiKey ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                      </button>
+                    </div>
+                    <button
+                      onClick={() => handleCopy(printer.api_key ?? '')}
+                      className="p-1.5 text-bambu-gray hover:text-white transition-colors flex-shrink-0"
+                      title={t('printers.copyToClipboard')}
+                    >
+                      <Copy className="w-4 h-4" />
+                    </button>
+                    <button
+                      onClick={() => setShowRegenerateConfirm(true)}
+                      disabled={regenerateKeyMutation.isPending}
+                      className="p-1.5 text-bambu-gray hover:text-yellow-400 transition-colors flex-shrink-0 disabled:opacity-50"
+                      title={t('virtualPrinter.slicerConnection.regenerate')}
+                    >
+                      <RefreshCw className="w-4 h-4" />
+                    </button>
+                  </div>
+                </div>
+                <div className="flex items-start gap-2 p-2 rounded bg-blue-500/10 border border-blue-500/30">
+                  <Info className="w-4 h-4 text-blue-400 flex-shrink-0 mt-0.5" />
+                  <p className="text-xs text-bambu-gray">{t('virtualPrinter.slicerConnection.hint')}</p>
+                </div>
+              </div>
+            )}
 
             {/* Mode */}
             <div>
               <div className="text-white text-sm font-medium mb-2">{t('virtualPrinter.mode.title')}</div>
               <div className="grid grid-cols-2 gap-2">
-                {(['immediate', 'review', 'print_queue', 'proxy'] as const).map((mode) => (
+                {modeOptions.map((mode) => (
                   <button
                     key={mode}
                     onClick={() => handleModeChange(mode)}
@@ -346,8 +534,8 @@ export function VirtualPrinterCard({ printer, models }: VirtualPrinterCardProps)
               </div>
             </div>
 
-            {/* Auto-dispatch toggle - only for print_queue mode */}
-            {localMode === 'print_queue' && (
+            {/* Auto-dispatch toggle - only for queue mode */}
+            {localMode === 'queue' && (
               <div className="pt-2 border-t border-bambu-dark-tertiary">
                 <div className="flex items-center justify-between gap-3">
                   <div className="min-w-0">
@@ -376,8 +564,8 @@ export function VirtualPrinterCard({ printer, models }: VirtualPrinterCardProps)
               </div>
             )}
 
-            {/* Force-color-match toggle - only for print_queue mode (#1188) */}
-            {localMode === 'print_queue' && (
+            {/* Force-color-match toggle - only for queue mode (#1188) */}
+            {localMode === 'queue' && (
               <div className="pt-2 border-t border-bambu-dark-tertiary">
                 <div className="flex items-center justify-between gap-3">
                   <div className="min-w-0">
@@ -406,7 +594,68 @@ export function VirtualPrinterCard({ printer, models }: VirtualPrinterCardProps)
               </div>
             )}
 
+            {/* Save-AMS-mapping toggle - only for queue mode */}
+            {localMode === 'queue' && (
+              <div className="pt-2 border-t border-bambu-dark-tertiary">
+                <div className="flex items-center justify-between gap-3">
+                  <div className="min-w-0">
+                    <div className="text-white text-sm font-medium">{t('virtualPrinter.saveAmsMapping.title')}</div>
+                    <div className="text-[10px] text-bambu-gray">{t('virtualPrinter.saveAmsMapping.description')}</div>
+                  </div>
+                  <button
+                    onClick={() => {
+                      const newVal = !localSaveAmsMapping;
+                      setLocalSaveAmsMapping(newVal);
+                      setPendingAction('saveAmsMapping');
+                      updateMutation.mutate({ save_ams_mapping: newVal });
+                    }}
+                    disabled={pendingAction === 'saveAmsMapping'}
+                    className={`relative w-10 h-5 rounded-full transition-colors flex-shrink-0 ${
+                      localSaveAmsMapping ? 'bg-bambu-green' : 'bg-bambu-dark-tertiary'
+                    } ${pendingAction === 'saveAmsMapping' ? 'opacity-50' : ''}`}
+                  >
+                    <span
+                      className={`absolute top-0.5 left-0.5 w-4 h-4 bg-white rounded-full transition-transform ${
+                        localSaveAmsMapping ? 'translate-x-5' : ''
+                      }`}
+                    />
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {/* G-code injection toggle - only for queue mode (#1516) */}
+            {localMode === 'queue' && (
+              <div className="pt-2 border-t border-bambu-dark-tertiary">
+                <div className="flex items-center justify-between gap-3">
+                  <div className="min-w-0">
+                    <div className="text-white text-sm font-medium">{t('virtualPrinter.gcodeInjection.title')}</div>
+                    <div className="text-[10px] text-bambu-gray">{t('virtualPrinter.gcodeInjection.description')}</div>
+                  </div>
+                  <button
+                    onClick={() => {
+                      const newVal = !localGcodeInjection;
+                      setLocalGcodeInjection(newVal);
+                      setPendingAction('gcodeInjection');
+                      updateMutation.mutate({ gcode_injection: newVal });
+                    }}
+                    disabled={pendingAction === 'gcodeInjection'}
+                    className={`relative w-10 h-5 rounded-full transition-colors flex-shrink-0 ${
+                      localGcodeInjection ? 'bg-bambu-green' : 'bg-bambu-dark-tertiary'
+                    } ${pendingAction === 'gcodeInjection' ? 'opacity-50' : ''}`}
+                  >
+                    <span
+                      className={`absolute top-0.5 left-0.5 w-4 h-4 bg-white rounded-full transition-transform ${
+                        localGcodeInjection ? 'translate-x-5' : ''
+                      }`}
+                    />
+                  </button>
+                </div>
+              </div>
+            )}
+
             {/* Tailscale toggle */}
+            {!isMoonraker && (
             <div className="pt-2 border-t border-bambu-dark-tertiary">
               <div className="flex items-center justify-between gap-3">
                 <div className="min-w-0">
@@ -433,9 +682,39 @@ export function VirtualPrinterCard({ printer, models }: VirtualPrinterCardProps)
                 </button>
               </div>
             </div>
+            )}
+
+            {/* Default project - every upload of this VP is linked to it */}
+            {localMode !== 'proxy' && (
+              <div className="pt-2 border-t border-bambu-dark-tertiary">
+                <div className="text-white text-sm font-medium mb-1">{t('virtualPrinter.defaultProject.title')}</div>
+                <p className="text-xs text-bambu-gray mb-2">{t('virtualPrinter.defaultProject.description')}</p>
+                <div className="relative">
+                  <select
+                    value={localDefaultProjectId ?? ''}
+                    onChange={(e) => {
+                      const value = e.target.value ? Number(e.target.value) : null;
+                      setLocalDefaultProjectId(value);
+                      setPendingAction('defaultProject');
+                      updateMutation.mutate({ default_project_id: value });
+                    }}
+                    disabled={pendingAction === 'defaultProject'}
+                    className="w-full bg-bambu-dark-secondary border border-bambu-dark-tertiary rounded-md px-3 py-1.5 text-white text-sm appearance-none cursor-pointer disabled:opacity-50 pr-10"
+                  >
+                    <option value="">{t('virtualPrinter.defaultProject.none')}</option>
+                    {[...(projects ?? [])]
+                      .sort((a, b) => a.name.localeCompare(b.name))
+                      .map((project) => (
+                        <option key={project.id} value={project.id}>{project.name}</option>
+                      ))}
+                  </select>
+                  <ChevronDown className="absolute right-3 top-1/2 -translate-y-1/2 w-4 h-4 text-bambu-gray pointer-events-none" />
+                </div>
+              </div>
+            )}
 
             {/* Printer Model - for non-proxy modes */}
-            {localMode !== 'proxy' && (
+            {!isMoonraker && localMode !== 'proxy' && (
               <div className="pt-2 border-t border-bambu-dark-tertiary">
                 <div className="text-white text-sm font-medium mb-1">{t('virtualPrinter.model.title')}</div>
                 <p className="text-xs text-bambu-gray mb-2">{t('virtualPrinter.model.description')}</p>
@@ -458,8 +737,8 @@ export function VirtualPrinterCard({ printer, models }: VirtualPrinterCardProps)
             {/* Proxy mode: hint about using target printer's access code */}
             {localMode === 'proxy' && (
               <div className="pt-2 border-t border-bambu-dark-tertiary">
-                <div className="flex items-start gap-2 p-2 rounded bg-blue-500/10 border border-blue-500/30">
-                  <Info className="w-4 h-4 text-blue-400 flex-shrink-0 mt-0.5" />
+                <div className="flex items-start gap-2 p-2 rounded bg-blue-50 border border-blue-300 dark:bg-blue-500/10 dark:border-blue-500/30">
+                  <Info className="w-4 h-4 text-blue-600 dark:text-blue-400 flex-shrink-0 mt-0.5" />
                   <p className="text-xs text-bambu-gray">
                     {t('virtualPrinter.proxy.accessCodeHint')}
                   </p>
@@ -468,53 +747,101 @@ export function VirtualPrinterCard({ printer, models }: VirtualPrinterCardProps)
             )}
 
             {/* Access Code - only for non-proxy modes */}
-            {localMode !== 'proxy' && (
+            {!isMoonraker && localMode !== 'proxy' && (
               <div className="pt-2 border-t border-bambu-dark-tertiary">
                 <div className="flex items-center gap-2 mb-2">
                   <div className="text-white text-sm font-medium">{t('virtualPrinter.accessCode.title')}</div>
-                  {printer.access_code_set ? (
-                    <span className="flex items-center gap-1 text-xs text-green-400">
+                  {inheritsAccessCodeFromTarget ? (
+                    <span className="flex items-center gap-1 text-xs text-blue-700 dark:text-blue-400">
+                      <Info className="w-3 h-3" />
+                      {t('virtualPrinter.accessCode.inheritedFromTarget')}
+                    </span>
+                  ) : printer.access_code_set ? (
+                    <span className="flex items-center gap-1 text-xs text-green-700 dark:text-green-400">
                       <Check className="w-3 h-3" />
                       {t('virtualPrinter.accessCode.isSet')}
                     </span>
                   ) : (
-                    <span className="flex items-center gap-1 text-xs text-yellow-400">
+                    <span className="flex items-center gap-1 text-xs text-yellow-700 dark:text-yellow-400">
                       <AlertTriangle className="w-3 h-3" />
                       {t('virtualPrinter.accessCode.notSet')}
                     </span>
                   )}
                 </div>
-                <div className="flex gap-2">
-                  <div className="relative flex-1">
-                    <input
-                      type={showAccessCode ? 'text' : 'password'}
-                      value={localAccessCode}
-                      onChange={(e) => setLocalAccessCode(e.target.value)}
-                      placeholder={printer.access_code_set ? t('virtualPrinter.accessCode.placeholderChange') : t('virtualPrinter.accessCode.placeholder')}
-                      maxLength={8}
-                      className="w-full bg-bambu-dark-secondary border border-bambu-dark-tertiary rounded-md px-3 py-1.5 text-white text-sm placeholder-bambu-gray pr-10 font-mono"
-                    />
-                    <button
-                      onClick={() => setShowAccessCode(!showAccessCode)}
-                      className="absolute right-2 top-1/2 -translate-y-1/2 text-bambu-gray hover:text-white"
+                {printer.access_code_resynced && (
+                  <div className="flex items-start gap-2 p-2 mb-2 rounded bg-yellow-50 border border-yellow-300 dark:bg-yellow-500/10 dark:border-yellow-500/30">
+                    <AlertTriangle className="w-4 h-4 text-yellow-700 dark:text-yellow-400 flex-shrink-0 mt-0.5" />
+                    <p className="text-xs text-bambu-gray flex-1">{t('virtualPrinter.accessCode.resyncedNotice')}</p>
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      onClick={() => {
+                        setPendingAction('dismissResynced');
+                        updateMutation.mutate({ access_code_resynced: false });
+                      }}
+                      disabled={pendingAction === 'dismissResynced'}
                     >
-                      {showAccessCode ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-                    </button>
+                      {t('virtualPrinter.accessCode.resyncedDismiss')}
+                    </Button>
                   </div>
-                  <Button
-                    onClick={handleAccessCodeChange}
-                    disabled={!localAccessCode || pendingAction === 'accessCode'}
-                    variant="primary"
-                  >
-                    {pendingAction === 'accessCode' ? <Loader2 className="w-4 h-4 animate-spin" /> : t('common.save')}
-                  </Button>
-                </div>
-                {localAccessCode && (
-                  <p className="text-xs text-bambu-gray mt-1">
-                    <span className={localAccessCode.length === 8 ? 'text-green-400' : 'text-yellow-400'}>
-                      {t('virtualPrinter.accessCode.charCount', { count: localAccessCode.length })}
-                    </span>
-                  </p>
+                )}
+                {inheritsAccessCodeFromTarget ? (
+                  <>
+                    <div className="relative">
+                      <input
+                        type={showAccessCode ? 'text' : 'password'}
+                        value={inheritedAccessCode}
+                        readOnly
+                        aria-label={t('virtualPrinter.accessCode.title')}
+                        className="w-full bg-bambu-dark-secondary border border-bambu-dark-tertiary rounded-md px-3 py-1.5 text-white text-sm pr-10 font-mono opacity-90 cursor-default"
+                      />
+                      <button
+                        onClick={() => setShowAccessCode(!showAccessCode)}
+                        className="absolute right-2 top-1/2 -translate-y-1/2 text-bambu-gray hover:text-white"
+                        aria-label={showAccessCode ? t('virtualPrinter.accessCode.hide') : t('virtualPrinter.accessCode.reveal')}
+                      >
+                        {showAccessCode ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                      </button>
+                    </div>
+                    <p className="text-xs text-bambu-gray mt-1">
+                      {t('virtualPrinter.accessCode.derivedFromTargetHint')}
+                    </p>
+                  </>
+                ) : (
+                  <>
+                    <div className="flex gap-2">
+                      <div className="relative flex-1">
+                        <input
+                          type={showAccessCode ? 'text' : 'password'}
+                          value={localAccessCode}
+                          onChange={(e) => setLocalAccessCode(e.target.value)}
+                          placeholder={printer.access_code_set ? t('virtualPrinter.accessCode.placeholderChange') : t('virtualPrinter.accessCode.placeholder')}
+                          maxLength={8}
+                          className="w-full bg-bambu-dark-secondary border border-bambu-dark-tertiary rounded-md px-3 py-1.5 text-white text-sm placeholder-bambu-gray pr-10 font-mono"
+                        />
+                        <button
+                          onClick={() => setShowAccessCode(!showAccessCode)}
+                          className="absolute right-2 top-1/2 -translate-y-1/2 text-bambu-gray hover:text-white"
+                        >
+                          {showAccessCode ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                        </button>
+                      </div>
+                      <Button
+                        onClick={handleAccessCodeChange}
+                        disabled={!localAccessCode || pendingAction === 'accessCode'}
+                        variant="primary"
+                      >
+                        {pendingAction === 'accessCode' ? <Loader2 className="w-4 h-4 animate-spin" /> : t('common.save')}
+                      </Button>
+                    </div>
+                    {localAccessCode && (
+                      <p className="text-xs text-bambu-gray mt-1">
+                        <span className={localAccessCode.length === 8 ? 'text-green-700 dark:text-green-400' : 'text-yellow-700 dark:text-yellow-400'}>
+                          {t('virtualPrinter.accessCode.charCount', { count: localAccessCode.length })}
+                        </span>
+                      </p>
+                    )}
+                  </>
                 )}
               </div>
             )}
@@ -522,6 +849,9 @@ export function VirtualPrinterCard({ printer, models }: VirtualPrinterCardProps)
             {/* Target Printer */}
             <div className="pt-2 border-t border-bambu-dark-tertiary">
               <div className="text-white text-sm font-medium mb-2">{t('virtualPrinter.targetPrinter.title')}</div>
+              {isMoonraker && (
+                <p className="text-xs text-bambu-gray mb-2">{t('virtualPrinter.targetPrinter.moonrakerHint')}</p>
+              )}
               <div className="relative">
                 <select
                   value={localTargetPrinterId ?? ''}
@@ -533,7 +863,7 @@ export function VirtualPrinterCard({ printer, models }: VirtualPrinterCardProps)
                   className="w-full bg-bambu-dark-secondary border border-bambu-dark-tertiary rounded-md px-3 py-1.5 text-white text-sm appearance-none cursor-pointer disabled:opacity-50 pr-10"
                 >
                   <option value="">{t('virtualPrinter.targetPrinter.placeholder')}</option>
-                  {printers?.map((p) => (
+                  {targetPrinterOptions?.map((p) => (
                     <option key={p.id} value={p.id}>{p.name} ({p.ip_address})</option>
                   ))}
                 </select>
@@ -541,7 +871,9 @@ export function VirtualPrinterCard({ printer, models }: VirtualPrinterCardProps)
               </div>
             </div>
 
-            {/* Bind Interface */}
+            {/* Bind Interface + Remote Interface - Bambu-compatible VPs only */}
+            {!isMoonraker && (
+            <>
             <div className="pt-2 border-t border-bambu-dark-tertiary">
               <div className="text-white text-sm font-medium mb-1">{t('virtualPrinter.bindIp.title')}</div>
               <div className="relative">
@@ -572,7 +904,7 @@ export function VirtualPrinterCard({ printer, models }: VirtualPrinterCardProps)
               <div className="flex items-center gap-2 mb-1">
                 <div className="text-white text-sm font-medium">{t('virtualPrinter.remoteInterface.title')}</div>
                 {localRemoteInterfaceIp ? (
-                  <span className="flex items-center gap-1 text-xs text-green-400"><Check className="w-3 h-3" /></span>
+                  <span className="flex items-center gap-1 text-xs text-green-700 dark:text-green-400"><Check className="w-3 h-3" /></span>
                 ) : (
                   <span className="flex items-center gap-1 text-xs text-bambu-gray" title={t('virtualPrinter.remoteInterface.optional')}><Info className="w-3 h-3" /></span>
                 )}
@@ -594,6 +926,8 @@ export function VirtualPrinterCard({ printer, models }: VirtualPrinterCardProps)
                 <ChevronDown className="absolute right-3 top-1/2 -translate-y-1/2 w-4 h-4 text-bambu-gray pointer-events-none" />
               </div>
             </div>
+            </>
+            )}
           </CardContent>
         )}
       </Card>
@@ -607,6 +941,18 @@ export function VirtualPrinterCard({ printer, models }: VirtualPrinterCardProps)
           isLoading={deleteMutation.isPending}
           onConfirm={() => deleteMutation.mutate()}
           onCancel={() => setShowDeleteConfirm(false)}
+        />
+      )}
+
+      {showRegenerateConfirm && (
+        <ConfirmModal
+          title={t('virtualPrinter.slicerConnection.regenerateConfirmTitle')}
+          message={t('virtualPrinter.slicerConnection.regenerateConfirmMessage')}
+          variant="danger"
+          confirmText={t('virtualPrinter.slicerConnection.regenerate')}
+          isLoading={regenerateKeyMutation.isPending}
+          onConfirm={() => regenerateKeyMutation.mutate()}
+          onCancel={() => setShowRegenerateConfirm(false)}
         />
       )}
 

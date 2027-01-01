@@ -5,6 +5,10 @@ from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from backend.app.core.database import Base
 
+# The priorities and statuses the project editor accepts.
+PROJECT_PRIORITIES = ("low", "normal", "high", "urgent")
+PROJECT_STATUSES = ("active", "completed", "archived")
+
 
 class Project(Base):
     """Project to group related prints (e.g., 'Voron Build' with multiple parts)."""
@@ -16,6 +20,11 @@ class Project(Base):
     description: Mapped[str | None] = mapped_column(Text, nullable=True)
     color: Mapped[str | None] = mapped_column(String(20), nullable=True)  # Hex color for UI
     status: Mapped[str] = mapped_column(String(20), default="active")  # active, completed, archived
+    # Optional external order / tracking number (e.g. an Etsy order number)
+    # for projects used as print "jobs".
+    order_number: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    # Optional waste / purge surcharge (%) applied to the planned material cost
+    waste_percent: Mapped[float | None] = mapped_column(Float, nullable=True)
 
     # External link rendered as a clickable icon next to the project name (#1155).
     url: Mapped[str | None] = mapped_column(String(2048), nullable=True)
@@ -30,6 +39,9 @@ class Project(Base):
     target_parts_count: Mapped[int | None] = mapped_column(
         Integer, nullable=True
     )  # Optional target number of parts/objects
+    # Optional copies-per-file target (#1897): every printable file in the
+    # project's linked folders should be printed this many times ("sets").
+    target_sets: Mapped[int | None] = mapped_column(Integer, nullable=True)
 
     # Phase 2: Rich text notes (HTML from WYSIWYG editor)
     notes: Mapped[str | None] = mapped_column(Text, nullable=True)
@@ -74,8 +86,12 @@ class Project(Base):
         foreign_keys="Project.parent_id",
     )
     bom_items: Mapped[list["ProjectBOMItem"]] = relationship(back_populates="project", cascade="all, delete-orphan")
+    plan_items: Mapped[list["ProjectPlanItem"]] = relationship(
+        back_populates="project", cascade="all, delete-orphan", order_by="ProjectPlanItem.sort_order"
+    )
 
 
 from backend.app.models.archive import PrintArchive  # noqa: E402
 from backend.app.models.print_queue import PrintQueueItem  # noqa: E402
 from backend.app.models.project_bom import ProjectBOMItem  # noqa: E402
+from backend.app.models.project_plan import ProjectPlanItem  # noqa: E402
